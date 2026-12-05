@@ -1,8 +1,10 @@
+import os
 import time
 import tracemalloc
+
 import numpy as np
 import xarray as xr
-import os
+
 from kuoeliassen import solve_ke
 
 
@@ -23,8 +25,11 @@ def benchmark():
     vu = ds['vu_eddy'].fillna(0.0).values
     p = ds['pressure'].values
     lat = ds['latitude'].values
-    if 'diabatic_heating' in ds:
-        heating = ds['diabatic_heating'].fillna(0.0).values
+    heating = (
+        ds['diabatic_heating'].fillna(0.0).values
+        if 'diabatic_heating' in ds
+        else np.zeros_like(temp)
+    )
     print(f"Grid Dimensions: {len(p)} levels x {len(lat)} latitudes")
     print("-" * 60)
 

@@ -5,10 +5,11 @@ Tests xarray DataArray/Dataset wrapper functions.
 Target: 90%+ coverage for xarray_interface.py
 """
 
-import pytest
 import numpy as np
+import pytest
 import xarray as xr
-from kuoeliassen.xarray_interface import solve_ke_xarray, solve_ke_LHS_xarray
+
+from kuoeliassen.xarray_interface import solve_ke_LHS_xarray, solve_ke_xarray
 
 
 class TestSolveKEXarrayBasic:
@@ -556,6 +557,209 @@ class TestXarrayErrorHandling:
                 pressure_dim='pressure',
                 latitude_dim='latitude'
             )
+
+
+class TestXarrayUnitsAndDimensions:
+    """Regression tests for hPa/radian coordinate preservation and arbitrary dim orders."""
+
+    def test_solve_ke_xarray_hpa_and_radians_no_nans(self):
+        """hPa pressure and radian latitude coordinates must not produce NaNs."""
+        from kuoeliassen import solve_ke
+
+        rng = np.random.default_rng(42)
+        nt, nz, ny = 2, 5, 6
+        p_hpa_desc = np.array([1000.0, 850.0, 700.0, 500.0, 300.0])
+        lat_rad_desc = np.deg2rad(np.array([50.0, 30.0, 10.0, -10.0, -30.0, -50.0]))
+        time = np.arange(nt)
+
+        v_vals = rng.normal(0.0, 0.5, size=(nt, nz, ny))
+        t_vals = 260.0 + rng.normal(0.0, 5.0, size=(nt, nz, ny))
+        rad_vals = rng.normal(0.0, 1e-5, size=(nt, nz, ny))
+        lat_vals = rng.normal(0.0, 1e-5, size=(nt, nz, ny))
+        vt_vals = rng.normal(0.0, 0.5, size=(nt, nz, ny))
+        vu_vals = rng.normal(0.0, 0.5, size=(nt, nz, ny))
+
+        coords = {'time': time, 'level': p_hpa_desc, 'lat': lat_rad_desc}
+        dims = ['time', 'level', 'lat']
+        result = solve_ke_xarray(
+            v=xr.DataArray(v_vals, dims=dims, coords=coords),
+            temperature=xr.DataArray(t_vals, dims=dims, coords=coords),
+            vt_eddy=xr.DataArray(vt_vals, dims=dims, coords=coords),
+            vu_eddy=xr.DataArray(vu_vals, dims=dims, coords=coords),
+            rad_heating=xr.DataArray(rad_vals, dims=dims, coords=coords),
+            latent_heating=xr.DataArray(lat_vals, dims=dims, coords=coords),
+            pressure_dim='level',
+            latitude_dim='lat',
+            qgpv=True,
+        )
+
+        for var_name in result.data_vars:
+            arr = result[var_name].values
+            assert not np.any(np.isnan(arr)), f"NaN found in {var_name}"
+            assert not np.any(np.isinf(arr)), f"Inf found in {var_name}"
+
+        np.testing.assert_allclose(result.coords['level'].values, p_hpa_desc)
+        np.testing.assert_allclose(result.coords['lat'].values, lat_rad_desc)
+
+        # Verify parity against core solve_ke with ascending Pa & deg
+        ref = solve_ke(
+            v=v_vals[:, ::-1, ::-1],
+            temperature=t_vals[:, ::-1, ::-1],
+            vt_eddy=vt_vals[:, ::-1, ::-1],
+            vu_eddy=vu_vals[:, ::-1, ::-1],
+            pressure=p_hpa_desc[::-1] * 100.0,
+            latitude=np.rad2deg(lat_rad_desc[::-1]),
+            rad_heating=rad_vals[:, ::-1, ::-1],
+            latent_heating=lat_vals[:, ::-1, ::-1],
+            qgpv=True,
+        )
+        np.testing.assert_allclose(result['PSI'].values[:, ::-1, ::-1], ref['PSI'], rtol=1e-12, atol=1e-12)
+
+    def test_solve_ke_lhs_xarray_hpa_and_radians_no_nans(self):
+        """solve_ke_LHS_xarray with hPa & radians must preserve coords without NaNs."""
+        from kuoeliassen import solve_ke_LHS
+
+        rng = np.random.default_rng(7)
+        nt, nz, ny = 2, 5, 4
+        p_hpa_desc = np.array([1000.0, 850.0, 700.0, 500.0, 300.0])
+        lat_rad_desc = np.deg2rad(np.array([45.0, 25.0, -25.0, -45.0]))
+        time = np.arange(nt)
+        coords = {'time': time, 'level': p_hpa_desc, 'lat': lat_rad_desc}
+        dims = ['time', 'level', 'lat']
+
+        psi_base = rng.normal(0.0, 1e9, size=(nt, nz, ny))
+        temp_base = 260.0 + rng.normal(0.0, 5.0, size=(nt, nz, ny))
+        psi_curr = rng.normal(0.0, 1e9, size=(nt, nz, ny))
+        temp_curr = 262.0 + rng.normal(0.0, 5.0, size=(nt, nz, ny))
+
+        res = solve_ke_LHS_xarray(
+            psi_base=xr.DataArray(psi_base, dims=dims, coords=coords),
+            temp_base=xr.DataArray(temp_base, dims=dims, coords=coords),
+            psi_current=xr.DataArray(psi_curr, dims=dims, coords=coords),
+            temp_current=xr.DataArray(temp_curr, dims=dims, coords=coords),
+            pressure_dim='level',
+            latitude_dim='lat',
+        )
+
+        for var_name in ('PSI_stability', 'PSI_residual'):
+            assert not np.any(np.isnan(res[var_name].values))
+        np.testing.assert_allclose(res.coords['level'].values, p_hpa_desc)
+        np.testing.assert_allclose(res.coords['lat'].values, lat_rad_desc)
+
+        ref = solve_ke_LHS(
+            psi_base=psi_base[:, ::-1, ::-1],
+            temp_base=temp_base[:, ::-1, ::-1],
+            psi_current=psi_curr[:, ::-1, ::-1],
+            temp_current=temp_curr[:, ::-1, ::-1],
+            pressure=p_hpa_desc[::-1] * 100.0,
+            latitude=np.rad2deg(lat_rad_desc[::-1]),
+        )
+        np.testing.assert_allclose(res['PSI_stability'].values[:, ::-1, ::-1], ref['PSI_stability'], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(res['PSI_residual'].values[:, ::-1, ::-1], ref['PSI_residual'], rtol=1e-12, atol=1e-12)
+
+    def test_solve_ke_xarray_custom_non_spatial_dim_and_transposed_dims(self):
+        """Support custom non-spatial dim (e.g. 'month') and transposed ('lat', 'level') order."""
+        from kuoeliassen import solve_ke
+
+        rng = np.random.default_rng(11)
+        nz, ny, nmonth = 5, 4, 3
+        p_pa = np.array([20000.0, 40000.0, 60000.0, 80000.0, 100000.0])
+        lat_deg = np.array([-40.0, -20.0, 20.0, 40.0])
+        months = np.array([1, 2, 3])
+
+        # 2D transposed: ('lat', 'level')
+        v_2d = rng.normal(0.0, 0.5, size=(ny, nz))
+        t_2d = 260.0 + rng.normal(0.0, 5.0, size=(ny, nz))
+        q_2d = rng.normal(0.0, 1e-5, size=(ny, nz))
+        vt_2d = rng.normal(0.0, 0.5, size=(ny, nz))
+        vu_2d = rng.normal(0.0, 0.5, size=(ny, nz))
+        coords_2d = {'lat': lat_deg, 'level': p_pa}
+
+        res_2d = solve_ke_xarray(
+            v=xr.DataArray(v_2d, dims=['lat', 'level'], coords=coords_2d),
+            temperature=xr.DataArray(t_2d, dims=['lat', 'level'], coords=coords_2d),
+            vt_eddy=xr.DataArray(vt_2d, dims=['lat', 'level'], coords=coords_2d),
+            vu_eddy=xr.DataArray(vu_2d, dims=['lat', 'level'], coords=coords_2d),
+            heating=xr.DataArray(q_2d, dims=['lat', 'level'], coords=coords_2d),
+            pressure_dim='level',
+            latitude_dim='lat',
+        )
+        assert res_2d['PSI'].dims == ('lat', 'level')
+        ref_2d = solve_ke(v_2d.T, t_2d.T, vt_2d.T, vu_2d.T, p_pa, lat_deg, heating=q_2d.T)
+        np.testing.assert_allclose(res_2d['PSI'].values, ref_2d['PSI'].T, rtol=1e-12, atol=1e-12)
+
+        # 3D transposed with custom dim 'month': ('lat', 'month', 'level')
+        v_3d = rng.normal(0.0, 0.5, size=(ny, nmonth, nz))
+        t_3d = 260.0 + rng.normal(0.0, 5.0, size=(ny, nmonth, nz))
+        q_3d = rng.normal(0.0, 1e-5, size=(ny, nmonth, nz))
+        vt_3d = rng.normal(0.0, 0.5, size=(ny, nmonth, nz))
+        vu_3d = rng.normal(0.0, 0.5, size=(ny, nmonth, nz))
+        coords_3d = {'lat': lat_deg, 'month': months, 'level': p_pa}
+        dims_3d = ['lat', 'month', 'level']
+
+        res_3d = solve_ke_xarray(
+            v=xr.DataArray(v_3d, dims=dims_3d, coords=coords_3d),
+            temperature=xr.DataArray(t_3d, dims=dims_3d, coords=coords_3d),
+            vt_eddy=xr.DataArray(vt_3d, dims=dims_3d, coords=coords_3d),
+            vu_eddy=xr.DataArray(vu_3d, dims=dims_3d, coords=coords_3d),
+            heating=xr.DataArray(q_3d, dims=dims_3d, coords=coords_3d),
+            pressure_dim='level',
+            latitude_dim='lat',
+        )
+        assert res_3d['PSI'].dims == ('lat', 'month', 'level')
+        assert 'month' in res_3d.coords
+        np.testing.assert_array_equal(res_3d.coords['month'].values, months)
+
+        ref_3d = solve_ke(
+            np.transpose(v_3d, (1, 2, 0)),
+            np.transpose(t_3d, (1, 2, 0)),
+            np.transpose(vt_3d, (1, 2, 0)),
+            np.transpose(vu_3d, (1, 2, 0)),
+            p_pa,
+            lat_deg,
+            heating=np.transpose(q_3d, (1, 2, 0)),
+        )
+        np.testing.assert_allclose(
+            res_3d['PSI'].values, np.transpose(ref_3d['PSI'], (2, 0, 1)), rtol=1e-12, atol=1e-12
+        )
+
+    def test_solve_ke_lhs_xarray_custom_dim_and_transposed(self):
+        """solve_ke_LHS_xarray supports custom non-spatial dim and transposed dims."""
+        from kuoeliassen import solve_ke_LHS
+
+        rng = np.random.default_rng(19)
+        ny, nmonth, nz = 4, 2, 5
+        p_pa = np.array([20000.0, 40000.0, 60000.0, 80000.0, 100000.0])
+        lat_deg = np.array([-40.0, -20.0, 20.0, 40.0])
+        months = np.array([1, 7])
+        coords = {'lat': lat_deg, 'month': months, 'level': p_pa}
+        dims = ['lat', 'month', 'level']
+
+        psi_b = rng.normal(0.0, 1e9, size=(ny, nmonth, nz))
+        t_b = 260.0 + rng.normal(0.0, 5.0, size=(ny, nmonth, nz))
+        psi_c = rng.normal(0.0, 1e9, size=(ny, nmonth, nz))
+        t_c = 261.0 + rng.normal(0.0, 5.0, size=(ny, nmonth, nz))
+
+        res = solve_ke_LHS_xarray(
+            psi_base=xr.DataArray(psi_b, dims=dims, coords=coords),
+            temp_base=xr.DataArray(t_b, dims=dims, coords=coords),
+            psi_current=xr.DataArray(psi_c, dims=dims, coords=coords),
+            temp_current=xr.DataArray(t_c, dims=dims, coords=coords),
+            pressure_dim='level',
+            latitude_dim='lat',
+        )
+        assert res['PSI_stability'].dims == ('lat', 'month', 'level')
+        ref = solve_ke_LHS(
+            np.transpose(psi_b, (1, 2, 0)),
+            np.transpose(t_b, (1, 2, 0)),
+            np.transpose(psi_c, (1, 2, 0)),
+            np.transpose(t_c, (1, 2, 0)),
+            p_pa,
+            lat_deg,
+        )
+        np.testing.assert_allclose(
+            res['PSI_stability'].values, np.transpose(ref['PSI_stability'], (2, 0, 1)), rtol=1e-12, atol=1e-12
+        )
 
 
 if __name__ == '__main__':

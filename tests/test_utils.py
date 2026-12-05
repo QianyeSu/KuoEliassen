@@ -5,9 +5,10 @@ Tests all utility functions for input validation and preprocessing.
 Target: 100% coverage for utils.py
 """
 
-import pytest
 import numpy as np
-from kuoeliassen.utils import normalize_pressure, normalize_latitude
+import pytest
+
+from kuoeliassen.utils import normalize_latitude, normalize_pressure
 
 
 class TestNormalizePressure:

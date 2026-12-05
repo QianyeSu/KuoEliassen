@@ -11,7 +11,7 @@
 
   <!-- <p>
     <a href="https://badge.fury.io/py/KuoEliassen"><img src="https://badge.fury.io/py/KuoEliassen.svg" alt="PyPI version"></a>
-    <a href="https://github.com/QianyeSu/KuoEliassen/actions/workflows/test-coverage.yml"><img src="https://github.com/QianyeSu/KuoEliassen/actions/workflows/test-coverage.yml/badge.svg?branch=main" alt="Tests"></a>
+    <a href="https://github.com/QianyeSu/KuoEliassen/actions/workflows/ci.yml"><img src="https://github.com/QianyeSu/KuoEliassen/actions/workflows/ci.yml/badge.svg?branch=main" alt="Tests"></a>
     </p> -->
 </div>
 <!-- <hr> -->
@@ -22,14 +22,14 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.18060064.svg)](https://doi.org/10.5281/zenodo.18060064)
 [![PyPI - Python Version](https://img.shields.io/pypi/pyversions/KuoEliassen)](https://pypi.org/project/KuoEliassen/)
 [![PyPI - Downloads](https://img.shields.io/pypi/dm/KuoEliassen)](https://pypi.org/project/KuoEliassen/)
-[![Tests](https://github.com/QianyeSu/KuoEliassen/actions/workflows/test-coverage.yml/badge.svg?branch=main)](https://github.com/QianyeSu/KuoEliassen/actions/workflows/test-coverage.yml)
+[![Tests](https://github.com/QianyeSu/KuoEliassen/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/QianyeSu/KuoEliassen/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/QianyeSu/KuoEliassen/graph/badge.svg?)](https://codecov.io/gh/QianyeSu/KuoEliassen)
 [![Build Status](https://github.com/QianyeSu/KuoEliassen/actions/workflows/build-wheels.yml/badge.svg)](https://github.com/QianyeSu/KuoEliassen/actions/workflows/build-wheels.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows-blue)](https://github.com/QianyeSu/KuoEliassen)
 [![License](https://img.shields.io/badge/License-BSD%203--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/downloads/)
 
-A high-performance, production-ready solver for the **Kuo-Eliassen equation** describing meridional atmospheric circulation forced by diabatic heating and eddy fluxes. Combines optimized Fortran 90 backend with intuitive Python interface.
+A high-performance, production-ready solver for the **Kuo-Eliassen equation** describing meridional atmospheric circulation forced by diabatic heating and eddy fluxes. Combines a Pure-Rust computational backend (via PyO3) with an intuitive Python interface.
 
 ## The Kuo-Eliassen Equation
 
@@ -113,7 +113,7 @@ The solver produces meridional streamfunction fields that reveal Hadley and Ferr
 
 ## Features
 
-- **Optimized Fortran Backend**: Core solver implemented in production-grade Fortran 90 with advanced numerical methods
+- **Pure-Rust Backend**: Core solver implemented in safe, high-performance Pure Rust (via PyO3) with zero external C/Fortran runtime dependencies
 - **Component Decomposition**: Separate diagnostic contributions from latent heating, radiative heating, eddy heat flux, and eddy momentum flux
 - **Flexible Interface**: NumPy and xarray-compatible APIs for seamless integration with scientific workflows
 - **Cross-Platform Support**: Pre-built wheels for Windows, macOS (Apple Silicon and Intel), and Linux
@@ -142,16 +142,17 @@ No compiler required! Wheels are provided for:
 
 If you want to contribute or modify the code:
 
-1. **Prerequisites**: Install a Fortran compiler
-   - Windows: `conda install -c conda-forge gcc-gfortran -y`
-   - macOS: `brew install gcc`
-   - Linux: `sudo apt-get install gfortran` (Ubuntu/Debian)
+1. **Prerequisites**: Install the Rust toolchain (`rustup` / `cargo`) and `maturin`:
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   pip install maturin
+   ```
 
 2. **Clone and install**:
    ```bash
    git clone https://github.com/QianyeSu/KuoEliassen.git
    cd KuoEliassen
-   pip install -e .
+   pip install -e . --no-build-isolation
    ```
 
 
@@ -320,9 +321,9 @@ psi.plot()  # Easy visualization
 ### Development Requirements
 
 For building from source, you'll need:
-- A GCC-compatible C/Fortran toolchain, tested with `gcc` and `gfortran`
-- Meson build system
-- NumPy headers for the direct C extension wrapper
+- Rust toolchain (`rustup` / `cargo`)
+- `maturin` build backend
+- Python ≥ 3.9
 
 ## License
 
@@ -377,4 +378,4 @@ This solver implements the Kuo-Eliassen equation, a fundamental tool in atmosphe
 The numerical implementation employs:
 - **SOR (Successive Over-Relaxation)** iterative solver for the elliptic operator
 - **Centered finite differences** for spatial derivatives with pole-aware boundary handling
-- **Fortran 90** for high performance and portability
+- **Pure Rust (PyO3)** for high performance, memory safety, and zero-dependency portability

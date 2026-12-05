@@ -3,8 +3,12 @@ Comprehensive tests for KuoEliassen package
 
 Target: 90%+ code coverage
 """
-import pytest
+import subprocess
+import sys
+import typing
+
 import numpy as np
+import pytest
 import xarray as xr
 
 
@@ -41,7 +45,35 @@ class TestPackageImports:
         """Test __all__ exports."""
         import kuoeliassen
         assert 'solve_ke' in kuoeliassen.__all__
+        assert 'solve_ke_LHS' in kuoeliassen.__all__
         assert 'solve_ke_xarray' in kuoeliassen.__all__
+        assert 'solve_ke_LHS_xarray' in kuoeliassen.__all__
+
+    def test_lazy_scipy_import(self):
+        """Importing kuoeliassen must not eagerly import scipy."""
+        code = (
+            "import sys, kuoeliassen; "
+            "assert 'scipy' not in sys.modules, [k for k in sys.modules if k.startswith('scipy')]"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+
+    def test_python39_compatible_type_hints(self):
+        """Runtime type hints must evaluate cleanly without Python 3.10+ PEP 604 unions."""
+        from kuoeliassen import solve_ke, solve_ke_LHS
+        from kuoeliassen.xarray_interface import solve_ke_LHS_xarray, solve_ke_xarray
+
+        for fn in (solve_ke, solve_ke_LHS, solve_ke_xarray, solve_ke_LHS_xarray):
+            hints = typing.get_type_hints(fn)
+            assert hints
+            for ann in getattr(fn, "__annotations__", {}).values():
+                if isinstance(ann, str):
+                    assert " | " not in ann
 
 
 class TestSolveKEBasic:
@@ -429,6 +461,253 @@ class TestEdgeCases:
 
         # Result should be float64
         assert result['PSI_Q'].dtype == np.float64
+
+
+class TestBatch3DParity:
+    """Test 3D batch solve_ke and solve_ke_LHS parity against 2D timestep loops."""
+
+    @staticmethod
+    def _make_grid_data(nt=3, nz=6, ny=8, seed=123):
+        rng = np.random.default_rng(seed)
+        pressure = np.linspace(10000.0, 100000.0, nz)
+        latitude = np.linspace(-60.0, 60.0, ny)
+        p_norm = (pressure / 100000.0)[:, None]
+        lat_cos = np.cos(np.deg2rad(latitude))[None, :]
+        t_base_prof = 215.0 + 70.0 * (p_norm ** 0.25) + 10.0 * lat_cos
+
+        temperature = t_base_prof[None, :, :] + rng.normal(0.0, 0.5, size=(nt, nz, ny))
+        v = rng.normal(0.0, 0.5, size=(nt, nz, ny))
+        vt_eddy = rng.normal(0.0, 1.0, size=(nt, nz, ny))
+        vu_eddy = rng.normal(0.0, 1.0, size=(nt, nz, ny))
+        rad_heating = rng.normal(0.0, 1e-5, size=(nt, nz, ny))
+        latent_heating = rng.normal(0.0, 1e-5, size=(nt, nz, ny))
+        return pressure, latitude, v, temperature, vt_eddy, vu_eddy, rad_heating, latent_heating
+
+    @pytest.mark.parametrize("solver", ["lu", "sor"])
+    def test_3d_solve_ke_parity_with_2d_loop(self, solver):
+        """3D solve_ke matches per-timestep 2D calls for single and decomposed heating."""
+        from kuoeliassen import solve_ke
+
+        p, lat, v, temp, vt, vu, rad, latent = self._make_grid_data()
+        nt = v.shape[0]
+
+        # Single heating mode with qgpv=True
+        res_3d = solve_ke(
+            v, temp, vt, vu, p, lat,
+            heating=rad + latent, qgpv=True, solver=solver, tol=1e-9,
+        )
+        for t in range(nt):
+            res_2d = solve_ke(
+                v[t], temp[t], vt[t], vu[t], p, lat,
+                heating=rad[t] + latent[t], qgpv=True, solver=solver, tol=1e-9,
+            )
+            assert res_3d.keys() == res_2d.keys()
+            for key in res_2d:
+                np.testing.assert_allclose(res_3d[key][t], res_2d[key], rtol=1e-12, atol=1e-12)
+
+        # Decomposed heating mode
+        res_3d_dec = solve_ke(
+            v, temp, vt, vu, p, lat,
+            rad_heating=rad, latent_heating=latent, qgpv=False, solver=solver, tol=1e-9,
+        )
+        for t in range(nt):
+            res_2d_dec = solve_ke(
+                v[t], temp[t], vt[t], vu[t], p, lat,
+                rad_heating=rad[t], latent_heating=latent[t], qgpv=False, solver=solver, tol=1e-9,
+            )
+            for key in res_2d_dec:
+                np.testing.assert_allclose(res_3d_dec[key][t], res_2d_dec[key], rtol=1e-12, atol=1e-12)
+
+    @pytest.mark.parametrize("solver", ["lu", "sor"])
+    def test_3d_solve_ke_lhs_2d_and_3d_base_parity(self, solver):
+        """3D solve_ke_LHS matches 2D loop for both 2D base and 3D base."""
+        from kuoeliassen import solve_ke, solve_ke_LHS
+
+        p, lat, v, temp, vt, vu, rad, latent = self._make_grid_data()
+        nt = v.shape[0]
+        psi_curr = solve_ke(v, temp, vt, vu, p, lat, heating=rad + latent, solver="lu")["PSI"]
+
+        # 2D base state
+        psi_base_2d = psi_curr[0]
+        temp_base_2d = temp[0]
+        lhs_3d_single = solve_ke_LHS(
+            psi_base_2d, temp_base_2d, psi_curr, temp, p, lat, solver=solver, tol=1e-9,
+        )
+        for t in range(nt):
+            lhs_2d = solve_ke_LHS(
+                psi_base_2d, temp_base_2d, psi_curr[t], temp[t], p, lat, solver=solver, tol=1e-9,
+            )
+            for key in ("PSI_stability", "PSI_residual"):
+                np.testing.assert_allclose(lhs_3d_single[key][t], lhs_2d[key], rtol=1e-12, atol=1e-12)
+
+        # 3D base state
+        rng = np.random.default_rng(99)
+        psi_base_3d = psi_curr + rng.normal(0.0, 1e6, size=psi_curr.shape)
+        temp_base_3d = temp - 1.5
+        lhs_3d_full = solve_ke_LHS(
+            psi_base_3d, temp_base_3d, psi_curr, temp, p, lat, solver=solver, tol=1e-9,
+        )
+        for t in range(nt):
+            lhs_2d = solve_ke_LHS(
+                psi_base_3d[t], temp_base_3d[t], psi_curr[t], temp[t], p, lat, solver=solver, tol=1e-9,
+            )
+            for key in ("PSI_stability", "PSI_residual"):
+                np.testing.assert_allclose(lhs_3d_full[key][t], lhs_2d[key], rtol=1e-12, atol=1e-12)
+
+    def test_3d_solve_ke_lhs_mixed_base_parity(self):
+        """3D solve_ke_LHS handles mixed 2D/3D base inputs identically to 2D loop."""
+        from kuoeliassen import solve_ke_LHS
+
+        p, lat, _, temp, _, _, _, _ = self._make_grid_data()
+        nt, nz, ny = temp.shape
+        rng = np.random.default_rng(7)
+        psi_base_2d = rng.normal(0.0, 1e9, size=(nz, ny))
+        temp_base_3d = temp - 2.0
+        psi_curr_3d = rng.normal(0.0, 1e9, size=(nt, nz, ny))
+
+        lhs_3d = solve_ke_LHS(psi_base_2d, temp_base_3d, psi_curr_3d, temp, p, lat)
+        for t in range(nt):
+            lhs_2d = solve_ke_LHS(psi_base_2d, temp_base_3d[t], psi_curr_3d[t], temp[t], p, lat)
+            for key in ("PSI_stability", "PSI_residual"):
+                np.testing.assert_allclose(lhs_3d[key][t], lhs_2d[key], rtol=1e-12, atol=1e-12)
+
+    def test_c_order_f_order_and_strided_inputs_parity(self):
+        """Native C-order float64, F-order, and non-contiguous strided inputs match identically."""
+        from kuoeliassen import _kuoeliassen_rs, solve_ke, solve_ke_LHS
+
+        nt, nz, ny = 3, 8, 12
+        p = np.linspace(10000.0, 100000.0, nz, dtype=np.float64)
+        lat = np.linspace(-70.0, 70.0, ny, dtype=np.float64)
+        phi = np.deg2rad(lat)
+        p_norm = (p / 100000.0)[:, None]
+        lat_cos = np.cos(phi)[None, :]
+        t_prof = 200.0 + 90.0 * (p_norm ** 0.286) + 15.0 * lat_cos
+
+        rng = np.random.default_rng(123)
+        temp_3d = np.ascontiguousarray(t_prof[None, :, :] + rng.normal(0.0, 0.02, (nt, nz, ny)), dtype=np.float64)
+        v_3d = np.ascontiguousarray(rng.normal(0.0, 0.5, (nt, nz, ny)), dtype=np.float64)
+        vt_3d = np.ascontiguousarray(rng.normal(0.0, 1.0, (nt, nz, ny)), dtype=np.float64)
+        vu_3d = np.ascontiguousarray(rng.normal(0.0, 1.0, (nt, nz, ny)), dtype=np.float64)
+        rad_3d = np.ascontiguousarray(rng.normal(0.0, 1e-5, (nt, nz, ny)), dtype=np.float64)
+        latent_3d = np.ascontiguousarray(rng.normal(0.0, 1e-5, (nt, nz, ny)), dtype=np.float64)
+
+        def _make_variants(arr: np.ndarray) -> tuple:
+            assert arr.flags["C_CONTIGUOUS"]
+            f_arr = np.asfortranarray(arr)
+            assert f_arr.flags["F_CONTIGUOUS"]
+            padded = np.empty((*arr.shape[:-1], arr.shape[-1] * 2), dtype=arr.dtype)
+            padded.fill(np.nan)
+            padded[..., ::2] = arr
+            s_arr = padded[..., ::2]
+            assert not s_arr.flags["C_CONTIGUOUS"] and not s_arr.flags["F_CONTIGUOUS"]
+            return arr, f_arr, s_arr
+
+        # 2D & 3D solve_ke across LU and SOR + qgpv=True
+        v_c, v_f, v_s = _make_variants(v_3d)
+        t_c, t_f, t_s = _make_variants(temp_3d)
+        vt_c, vt_f, vt_s = _make_variants(vt_3d)
+        vu_c, vu_f, vu_s = _make_variants(vu_3d)
+        r_c, r_f, r_s = _make_variants(rad_3d)
+        l_c, l_f, l_s = _make_variants(latent_3d)
+        p_c, _, p_s = _make_variants(p)
+        lat_c, _, lat_s = _make_variants(lat)
+
+        for solver in ("lu", "sor"):
+            ref_3d = solve_ke(v_c, t_c, vt_c, vu_c, p_c, lat_c, rad_heating=r_c, latent_heating=l_c, qgpv=True, solver=solver, tol=1e-9)
+            for args in (
+                (v_f, t_f, vt_f, vu_f, p_c, lat_c, r_f, l_f),
+                (v_s, t_s, vt_s, vu_s, p_s, lat_s, r_s, l_s),
+            ):
+                got_3d = solve_ke(args[0], args[1], args[2], args[3], args[4], args[5], rad_heating=args[6], latent_heating=args[7], qgpv=True, solver=solver, tol=1e-9)
+                for key, ref_val in ref_3d.items():
+                    assert got_3d[key].flags["C_CONTIGUOUS"] and got_3d[key].dtype == np.float64
+                    np.testing.assert_allclose(got_3d[key], ref_val, rtol=1e-12, atol=1e-12)
+
+            ref_2d = solve_ke(v_c[0], t_c[0], vt_c[0], vu_c[0], p_c, lat_c, heating=r_c[0] + l_c[0], qgpv=True, solver=solver, tol=1e-9)
+            for v2, t2, vt2, vu2, p2, la2, h2 in (
+                (np.asfortranarray(v_3d[0]), np.asfortranarray(temp_3d[0]), np.asfortranarray(vt_3d[0]), np.asfortranarray(vu_3d[0]), p_c, lat_c, np.asfortranarray(rad_3d[0] + latent_3d[0])),
+                (v_s[0], t_s[0], vt_s[0], vu_s[0], p_s, lat_s, r_s[0] + l_s[0]),
+            ):
+                got_2d = solve_ke(v2, t2, vt2, vu2, p2, la2, heating=h2, qgpv=True, solver=solver, tol=1e-9)
+                for key, ref_val in ref_2d.items():
+                    assert got_2d[key].flags["C_CONTIGUOUS"] and got_2d[key].dtype == np.float64
+                    np.testing.assert_allclose(got_2d[key], ref_val, rtol=1e-12, atol=1e-12)
+
+        # 2D & 3D solve_ke_LHS parity across C-order, F-order, and strided views
+        psi_curr_3d = solve_ke(v_c, t_c, vt_c, vu_c, p_c, lat_c, heating=r_c + l_c)["PSI"]
+        psi_c, psi_f, psi_s = _make_variants(psi_curr_3d)
+        tbase_3d = temp_3d - 1.5
+        tb_c, tb_f, tb_s = _make_variants(tbase_3d)
+        pb_c, _, pb_s = _make_variants(psi_curr_3d * 0.9)
+
+        lhs_ref_3d = solve_ke_LHS(pb_c, tb_c, psi_c, t_c, p_c, lat_c)
+        for pb, tb, pc, tc, pv, lv in (
+            (np.asfortranarray(pb_c), tb_f, psi_f, t_f, p_c, lat_c),
+            (pb_s, tb_s, psi_s, t_s, p_s, lat_s),
+        ):
+            lhs_got_3d = solve_ke_LHS(pb, tb, pc, tc, pv, lv)
+            for key in ("PSI_stability", "PSI_residual"):
+                assert lhs_got_3d[key].flags["C_CONTIGUOUS"]
+                np.testing.assert_allclose(lhs_got_3d[key], lhs_ref_3d[key], rtol=1e-12, atol=1e-12)
+
+        lhs_ref_2d = solve_ke_LHS(pb_c[0], tb_c[0], psi_c[0], t_c[0], p_c, lat_c)
+        for pb, tb, pc, tc, pv, lv in (
+            (np.asfortranarray(pb_c[0]), np.asfortranarray(tb_c[0]), np.asfortranarray(psi_c[0]), np.asfortranarray(t_c[0]), p_c, lat_c),
+            (pb_s[0], tb_s[0], psi_s[0], t_s[0], p_s, lat_s),
+        ):
+            lhs_got_2d = solve_ke_LHS(pb, tb, pc, tc, pv, lv)
+            for key in ("PSI_stability", "PSI_residual"):
+                assert lhs_got_2d[key].flags["C_CONTIGUOUS"]
+                np.testing.assert_allclose(lhs_got_2d[key], lhs_ref_2d[key], rtol=1e-12, atol=1e-12)
+
+        # Direct Rust PyO3 kernels accept C-order, F-order, and strided views identically
+        v2_c, v2_f, v2_s = _make_variants(v_3d[0])
+        t2_c, t2_f, t2_s = _make_variants(temp_3d[0])
+        lh2_c, lh2_f, lh2_s = _make_variants(latent_3d[0])
+        rh2_c, rh2_f, rh2_s = _make_variants(rad_3d[0])
+        vt2_c, vt2_f, vt2_s = _make_variants(vt_3d[0])
+        vu2_c, vu2_f, vu2_s = _make_variants(vu_3d[0])
+        phi_c, _, phi_s = _make_variants(phi)
+
+        rhs_ref = _kuoeliassen_rs.compute_rhs_components(v2_c, t2_c, lh2_c, rh2_c, vt2_c, vu2_c, p_c, phi_c, 1)
+        for args in (
+            (v2_f, t2_f, lh2_f, rh2_f, vt2_f, vu2_f, p_c, phi_c),
+            (v2_s, t2_s, lh2_s, rh2_s, vt2_s, vu2_s, p_s, phi_s),
+        ):
+            rhs_got = _kuoeliassen_rs.compute_rhs_components(*args, 1)
+            for g, r in zip(rhs_got, rhs_ref):
+                assert g.flags["C_CONTIGUOUS"]
+                np.testing.assert_allclose(g, r, rtol=1e-12, atol=1e-12)
+
+        n = nz * ny
+        row_c, col_c, val_c, nnz_c = _kuoeliassen_rs.build_ke_operator_coo(t2_c, p_c, phi_c, 1, n * 5)
+        row_f, col_f, val_f, nnz_f = _kuoeliassen_rs.build_ke_operator_coo(t2_f, p_c, phi_c, 1, n * 5)
+        row_s, col_s, val_s, nnz_s = _kuoeliassen_rs.build_ke_operator_coo(t2_s, p_s, phi_s, 1, n * 5)
+        assert nnz_f == nnz_c and nnz_s == nnz_c
+        np.testing.assert_array_equal(row_f[:nnz_f], row_c[:nnz_c])
+        np.testing.assert_array_equal(col_f[:nnz_f], col_c[:nnz_c])
+        np.testing.assert_allclose(val_f[:nnz_f], val_c[:nnz_c], rtol=1e-12, atol=1e-12)
+        np.testing.assert_array_equal(row_s[:nnz_s], row_c[:nnz_c])
+        np.testing.assert_array_equal(col_s[:nnz_s], col_c[:nnz_c])
+        np.testing.assert_allclose(val_s[:nnz_s], val_c[:nnz_c], rtol=1e-12, atol=1e-12)
+
+        rhs_ke_3d = np.ascontiguousarray(rhs_ref[0][:, :, None])
+        rhs_ke_f = np.asfortranarray(rhs_ke_3d)
+        sor_ke_c = _kuoeliassen_rs.sor_solve_ke(t2_c, p_c, phi_c, rhs_ke_3d, 1, 1.8, 1e-9, 20000)
+        sor_ke_f = _kuoeliassen_rs.sor_solve_ke(t2_f, p_c, phi_c, rhs_ke_f, 1, 1.8, 1e-9, 20000)
+        assert sor_ke_f[0].flags["C_CONTIGUOUS"]
+        np.testing.assert_allclose(sor_ke_f[0], sor_ke_c[0], rtol=1e-12, atol=1e-12)
+
+        rhs_coo_c = np.ascontiguousarray(rhs_ref[0].reshape(n, 1))
+        rhs_coo_f = np.asfortranarray(rhs_coo_c)
+        sor_coo_c = _kuoeliassen_rs.sor_solve_coo(
+            row_c[:nnz_c], col_c[:nnz_c], val_c[:nnz_c], rhs_coo_c, n, nnz_c, 1, 1.8, 1e-9, 20000,
+        )
+        sor_coo_f = _kuoeliassen_rs.sor_solve_coo(
+            row_f[:nnz_f], col_f[:nnz_f], val_f[:nnz_f], rhs_coo_f, n, nnz_f, 1, 1.8, 1e-9, 20000,
+        )
+        assert sor_coo_f[0].flags["C_CONTIGUOUS"]
+        np.testing.assert_allclose(sor_coo_f[0], sor_coo_c[0], rtol=1e-12, atol=1e-12)
 
 
 class TestUtilityFunctions:

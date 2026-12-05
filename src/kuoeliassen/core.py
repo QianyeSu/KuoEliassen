@@ -1,132 +1,265 @@
 """
-Core solver interface for KuoEliassen package
-Uses Fortran backend with COO format sparse matrices
-Supports LU decomposition and SOR iterative solvers
+Core solver interface for KuoEliassen package.
+Uses Pure-Rust backend via PyO3 with C-contiguous float64 arrays,
+with lazy SciPy SuperLU fallback for grids exceeding the banded LU limit.
 """
 
-import numpy as np
-from scipy.sparse import coo_matrix
-from scipy.sparse.linalg import splu
-from typing import Dict, Optional, Callable
+from __future__ import annotations
 
-from . import kuoeliassen_module as KuoEliassen_module
+import logging
+from collections.abc import Callable
+from typing import Optional
+
+import numpy as np
+
+from . import _kuoeliassen_rs
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================================================
 # Helpers
 # ============================================================================
 
-def _validate_shapes(checks: list):
+
+def _validate_shapes(checks: list) -> None:
     """Validate shapes of multiple arrays."""
     for arr, expected, name in checks:
         if arr.shape != expected:
-            raise ValueError(
-                f"{name} shape mismatch: {arr.shape} != {expected}")
+            raise ValueError(f"{name} shape mismatch: {arr.shape} != {expected}")
 
 
-def _to_fortran(*arrays):
-    """Convert arrays to Fortran-contiguous float32."""
-    return [np.asfortranarray(arr, dtype=np.float32) for arr in arrays]
+def _to_c_f64(*arrays):
+    """Convert arrays to C-contiguous float64 (zero-copy when already C-contiguous float64)."""
+    return [np.ascontiguousarray(arr, dtype=np.float64) for arr in arrays]
 
 
-def _reshape_solution(psi_flat: np.ndarray, nlat: int, nlev: int) -> np.ndarray:
-    """
-    Reshape flattened solution vector to (nlev, nlat) array.
+def _normalize_solver(solver: str) -> str:
+    """Normalize solver name, falling back to 'lu' for unknown values."""
+    return solver if solver in ("lu", "sor") else "lu"
 
-    Parameters
-    ----------
-    psi_flat : ndarray, shape (nlev * nlat,)
-        Flattened solution vector (Fortran order: lat varies fastest)
-    nlat : int
-        Number of latitude points
-    nlev : int
-        Number of pressure levels
 
-    Returns
-    -------
-    psi_2d : ndarray, shape (nlev, nlat)
-        Reshaped 2D solution array
-    """
-    return psi_flat.reshape((nlat, nlev), order='F').T
+def _as_3d_view(arr: np.ndarray, is_2d: bool) -> np.ndarray:
+    """Wrap a 2D array with a leading axis of size 1 without copying."""
+    return arr[np.newaxis, :, :] if is_2d else arr
+
 
 # ============================================================================
-# Solvers
+# Fallback Solvers
 # ============================================================================
 
 
-def _solve_lu(rhs_matrix: np.ndarray,
-              row_coo: Optional[np.ndarray] = None,
-              col_coo: Optional[np.ndarray] = None,
-              val_coo: Optional[np.ndarray] = None, **kwargs) -> np.ndarray:
-    """LU decomposition solver (default, fast for multiple RHS).
+def _solve_lu(
+    rhs_matrix: np.ndarray,
+    row_coo: Optional[np.ndarray] = None,
+    col_coo: Optional[np.ndarray] = None,
+    val_coo: Optional[np.ndarray] = None,
+    **kwargs,
+) -> np.ndarray:
+    """LU decomposition fallback solver using SciPy SuperLU (lazy-imported)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import splu
 
-    Parameters
-    ----------
-    rhs_matrix : ndarray, shape (n, nrhs)
-        Right-hand side vectors
-    row_coo, col_coo, val_coo : ndarray, optional
-        COO format arrays (0-indexed). Used to build CSC.
-    """
-    # Build CSC matrix from COO
     n = rhs_matrix.shape[0]
     lu = splu(coo_matrix((val_coo, (row_coo, col_coo)), shape=(n, n)).tocsc())
-    return np.array([lu.solve(rhs_matrix[:, i]) for i in range(rhs_matrix.shape[1])]).T
-
-
-def _solve_sor(rhs_matrix: np.ndarray,
-               omega: float = 1.8, tol: float = 1e-8,
-               max_iter: int = 50000,
-               row_coo: Optional[np.ndarray] = None,
-               col_coo: Optional[np.ndarray] = None,
-               val_coo: Optional[np.ndarray] = None, **kwargs) -> np.ndarray:
-    """
-    SOR (Successive Over-Relaxation) iterative solver.
-
-    Uses Fortran backend for optimized performance.
-    Directly uses COO arrays from Python (no redundant format conversion).
-
-    Parameters
-    ----------
-    rhs_matrix : ndarray, shape (n, nrhs)
-        Right-hand side vectors
-    omega : float
-        Relaxation factor (1.0 = Gauss-Seidel, ~1.8 conservative optimal for KE)
-    tol : float  
-        Convergence tolerance for residual norm (default: 1e-8)
-    max_iter : int
-        Maximum iterations before stopping (default: 50000)
-    row_coo, col_coo, val_coo : ndarray, required
-        COO arrays (0-indexed, will be converted to 1-indexed for Fortran)
-    """
-    n, n_rhs = rhs_matrix.shape
-    # Fortran sor_solve_coo expects 0-indexed COO (like build_ke_operator_coo output)
-    # Internal coo_to_csr_local will convert to 1-indexed
-    # All arrays must match Fortran interface types: int32 for indices, float32 for values
-    row_coo_f = np.asfortranarray(row_coo, dtype=np.int32)
-    col_coo_f = np.asfortranarray(col_coo, dtype=np.int32)
-    val_coo_f = np.asfortranarray(val_coo, dtype=np.float32)
-    rhs_f = np.asfortranarray(rhs_matrix, dtype=np.float32)
-    # Call Fortran SOR solver with pre-built matrix (1-indexed COO)
-    solutions, iterations, residuals, status = KuoEliassen_module.sor_solve_coo(
-        row_coo=row_coo_f, col_coo=col_coo_f, val_coo=val_coo_f,
-        rhs=rhs_f, n=n, nnz=len(row_coo), nrhs=n_rhs,
-        omega=omega, tol=tol, max_iter=max_iter
+    return np.column_stack(
+        [lu.solve(rhs_matrix[:, i]) for i in range(rhs_matrix.shape[1])]
     )
 
-    # Print convergence information for each RHS
+
+def _solve_sor(
+    rhs_matrix: np.ndarray,
+    omega: float = 1.8,
+    tol: float = 1e-8,
+    max_iter: int = 50000,
+    row_coo: Optional[np.ndarray] = None,
+    col_coo: Optional[np.ndarray] = None,
+    val_coo: Optional[np.ndarray] = None,
+    **kwargs,
+) -> np.ndarray:
+    """SOR (Successive Over-Relaxation) iterative solver via Rust COO routine."""
+    n, n_rhs = rhs_matrix.shape
+    row_coo_i = np.ascontiguousarray(row_coo, dtype=np.int32)
+    col_coo_i = np.ascontiguousarray(col_coo, dtype=np.int32)
+    val_coo_f = np.ascontiguousarray(val_coo, dtype=np.float64)
+    rhs_f = np.ascontiguousarray(rhs_matrix, dtype=np.float64)
+
+    solutions, iterations, residuals, status = _kuoeliassen_rs.sor_solve_coo(
+        row_coo=row_coo_i,
+        col_coo=col_coo_i,
+        val_coo=val_coo_f,
+        rhs=rhs_f,
+        n=n,
+        nnz=len(row_coo_i),
+        nrhs=n_rhs,
+        omega=float(omega),
+        tol=float(tol),
+        max_iter=int(max_iter),
+    )
+
     for i in range(n_rhs):
         converged = "converged" if status[i] == 0 else "not converged"
-        print(
-            f"SOR solver RHS#{i+1}: {converged} | iterations={iterations[i]:5d} | residual={residuals[i]:.3e}")
+        logger.debug(
+            "SOR solver RHS#%d: %s | iterations=%5d | residual=%.3e",
+            i + 1,
+            converged,
+            iterations[i],
+            residuals[i],
+        )
 
     return solutions
 
 
-# Solver registry: maps method name to solver function
-_SOLVERS: Dict[str, Callable] = {
-    'lu': _solve_lu,
-    'sor': _solve_sor,
+_SOLVERS: dict[str, Callable] = {
+    "lu": _solve_lu,
+    "sor": _solve_sor,
 }
+
+
+def _solve_ke_scipy_fallback(
+    v_3d: np.ndarray,
+    temp_3d: np.ndarray,
+    lh_3d: np.ndarray,
+    rh_3d: np.ndarray,
+    vt_3d: np.ndarray,
+    vu_3d: np.ndarray,
+    p_1d: np.ndarray,
+    phi_1d: np.ndarray,
+    single_heating_mode: bool,
+    qgpv: bool,
+) -> dict[str, np.ndarray]:
+    """Per-step SciPy SuperLU fallback when grid exceeds Rust banded LU limit."""
+    ntime, nlev, nlat = v_3d.shape
+    n_total = nlev * nlat
+
+    keys = [
+        "PSI",
+        "D",
+        "PSI_Q",
+        "PSI_latent",
+        "PSI_rad",
+        "PSI_vt",
+        "PSI_vu",
+        "PSI_x",
+    ]
+    if qgpv:
+        keys.extend(["momentum_term", "thermal_term", "residual"])
+
+    out = {k: np.empty((ntime, nlev, nlat), dtype=np.float64) for k in keys}
+
+    for t in range(ntime):
+        d_latent, d_rad, d_vt, d_vu, d_x, f_friction = (
+            _kuoeliassen_rs.compute_rhs_components(
+                v_3d[t],
+                temp_3d[t],
+                lh_3d[t],
+                rh_3d[t],
+                vt_3d[t],
+                vu_3d[t],
+                p_1d,
+                phi_1d,
+                1,
+            )
+        )
+        d_total = d_latent + d_rad + d_vt + d_vu + d_x
+
+        row_idx, col_idx, values, nnz = _kuoeliassen_rs.build_ke_operator_coo(
+            temp_3d[t], p_1d, phi_1d, 1, n_total * 5
+        )
+        row_idx = row_idx[:nnz]
+        col_idx = col_idx[:nnz]
+        values = values[:nnz]
+
+        rhs_list = [d_latent, d_rad, d_vt, d_vu, d_x, d_total]
+        rhs_matrix = np.column_stack([rhs.ravel() for rhs in rhs_list])
+        psi_solutions = _solve_lu(
+            rhs_matrix, row_coo=row_idx, col_coo=col_idx, val_coo=values
+        )
+
+        out["PSI"][t] = psi_solutions[:, 5].reshape((nlev, nlat))
+        out["D"][t] = d_total
+        out["PSI_Q"][t] = (psi_solutions[:, 0] + psi_solutions[:, 1]).reshape(
+            (nlev, nlat)
+        )
+        if single_heating_mode:
+            out["PSI_latent"][t].fill(0.0)
+            out["PSI_rad"][t].fill(0.0)
+        else:
+            out["PSI_latent"][t] = psi_solutions[:, 0].reshape((nlev, nlat))
+            out["PSI_rad"][t] = psi_solutions[:, 1].reshape((nlev, nlat))
+        out["PSI_vt"][t] = psi_solutions[:, 2].reshape((nlev, nlat))
+        out["PSI_vu"][t] = psi_solutions[:, 3].reshape((nlev, nlat))
+        out["PSI_x"][t] = psi_solutions[:, 4].reshape((nlev, nlat))
+
+        if qgpv:
+            mt, tt = _kuoeliassen_rs.compute_qgpv_balance_terms(
+                temp_3d[t],
+                v_3d[t],
+                f_friction,
+                lh_3d[t] + rh_3d[t],
+                vt_3d[t],
+                vu_3d[t],
+                p_1d,
+                phi_1d,
+            )
+            out["momentum_term"][t] = mt
+            out["thermal_term"][t] = tt
+            out["residual"][t] = mt - tt
+
+    return out
+
+
+def _solve_ke_lhs_scipy_fallback(
+    psi_base_3d: np.ndarray,
+    temp_base_3d: np.ndarray,
+    psi_curr_3d: np.ndarray,
+    temp_curr_3d: np.ndarray,
+    p_1d: np.ndarray,
+    phi_1d: np.ndarray,
+    base_is_single: bool,
+):
+    """Per-step SciPy SuperLU fallback for solve_ke_LHS when grid exceeds banded LU limit."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import splu
+
+    ntime, nlev, nlat = psi_curr_3d.shape
+    n_total = nlev * nlat
+
+    def _build_csc(temp_2d: np.ndarray):
+        row, col, val, nnz = _kuoeliassen_rs.build_ke_operator_coo(
+            temp_2d, p_1d, phi_1d, 1, n_total * 5
+        )
+        return coo_matrix(
+            (val[:nnz], (row[:nnz], col[:nnz])), shape=(n_total, n_total)
+        ).tocsc()
+
+    psi_stab = np.empty((ntime, nlev, nlat), dtype=np.float64)
+    psi_res = np.empty((ntime, nlev, nlat), dtype=np.float64)
+
+    if base_is_single:
+        l_base_csc = _build_csc(temp_base_3d[0])
+        lu_base = splu(l_base_csc)
+        psi_base_flat = psi_base_3d[0].ravel()
+
+    for t in range(ntime):
+        if not base_is_single:
+            l_base_csc = _build_csc(temp_base_3d[t])
+            lu_base = splu(l_base_csc)
+            psi_base_flat = psi_base_3d[t].ravel()
+
+        l_curr_csc = _build_csc(temp_curr_3d[t])
+        delta_l = l_curr_csc - l_base_csc
+        rhs_stab = -delta_l.dot(psi_base_flat)
+        rhs_res = -delta_l.dot(psi_curr_3d[t].ravel() - psi_base_flat)
+        psi_stab[t] = lu_base.solve(rhs_stab).reshape((nlev, nlat))
+        psi_res[t] = lu_base.solve(rhs_res).reshape((nlev, nlat))
+
+    return psi_stab, psi_res
+
+
+# ============================================================================
+# Public API
+# ============================================================================
 
 
 def solve_ke(
@@ -140,11 +273,11 @@ def solve_ke(
     rad_heating: Optional[np.ndarray] = None,
     latent_heating: Optional[np.ndarray] = None,
     qgpv: bool = False,
-    solver: str = 'lu',
+    solver: str = "lu",
     omega: float = 1.8,
     tol: float = 1e-8,
-    max_iter: int = 50000
-) -> Dict[str, np.ndarray]:
+    max_iter: int = 50000,
+) -> dict[str, np.ndarray]:
     """
     Solve the Kuo-Eliassen equation for meridional circulation.
 
@@ -158,9 +291,9 @@ def solve_ke(
     temperature : ndarray, shape (nlev, nlat) or (ntime, nlev, nlat)
         Temperature field [K]
     vt_eddy : ndarray, shape (nlev, nlat) or (ntime, nlev, nlat)
-        Eddy heat flux v'T' [K·m/s]
+        Eddy heat flux v'T' [K*m/s]
     vu_eddy : ndarray, shape (nlev, nlat) or (ntime, nlev, nlat)
-        Eddy momentum flux u'v' [m²/s²]
+        Eddy momentum flux u'v' [m^2/s^2]
     pressure : ndarray, shape (nlev,)
         Pressure levels [Pa], must be in ascending order (top to surface)
     latitude : ndarray, shape (nlat,)
@@ -173,12 +306,10 @@ def solve_ke(
         Latent heating rate [K/s]
     qgpv : bool, optional
         If True, compute and return QGPV balance diagnostic terms (default: False)
-        Friction forcing is automatically computed from mean wind and eddy fluxes
     solver : str, optional
         Solver method: 'lu' (default, direct) or 'sor' (iterative)
     omega : float, optional
         SOR relaxation factor (only used when solver='sor', default: 1.8)
-        Conservative setting for stability across different datasets
     tol : float, optional
         SOR convergence tolerance (only used when solver='sor', default: 1e-8)
     max_iter : int, optional
@@ -187,137 +318,110 @@ def solve_ke(
     Returns
     -------
     result : dict
-        Dictionary containing:
-        - 'PSI': Total streamfunction [kg/s]
-        - 'D': Total RHS forcing
-        - 'PSI_latent': Latent heating component
-        - 'PSI_rad': Radiative heating component
-        - 'PSI_vt': Eddy heat flux component
-        - 'PSI_vu': Eddy momentum flux component
-        - 'PSI_x': Friction component
-
-        If qgpv=True, also includes:
-        - 'momentum_term': ∂F_total/∂y [s⁻²] - Momentum forcing term
-        - 'thermal_term': f*(∂Q_θ/∂p)/(∂θ/∂p) [s⁻²] - Thermal forcing term
-        - 'qgpv_residual': momentum_term - thermal_term [s⁻²] - Balance residual
-
-        Note: Friction forcing (F) is automatically computed from v and vu_eddy
-              as: F = d(u'v'*cos²φ)/dφ / cos²φ - v*f
-
-        For 3D input, all output arrays have shape (ntime, nlev, nlat)
-
-    Notes
-    -----
-    - **Latitude Grid**: The input latitude grid **must not** include the exact poles (±90°).
-      The equation is singular at the poles due to 1/cos(phi) terms.
-      Ensure latitude values are within (-90, 90), e.g., [-89.9, 89.9].
-    - **Pressure Grid**: Pressure levels must be in ascending order (e.g., 100 to 100000 Pa).
-    Heating input modes:
-    - Mode 1: Only `heating` provided → single total heating term
-    - Mode 2: Both `rad_heating` and `latent_heating` provided → 
-      separate radiative and latent heating components (heating ignored)
-
-    Examples
-    --------
-    # Mode 1: Single heating
-    result = solve_ke(v, T, vt, vu, p, lat, heating=Q)
-
-    # Mode 2: Decomposed heating (separate radiative and latent)
-    result = solve_ke(v, T, vt, vu, p, lat, 
-                      rad_heating=Q_rad, latent_heating=Q_latent)
-
-    # 3D time series
-    result = solve_ke(v_3d, T_3d, vt_3d, vu_3d, p, lat, heating=Q_3d)
+        Dictionary containing 'PSI', 'D', 'PSI_Q', 'PSI_latent', 'PSI_rad',
+        'PSI_vt', 'PSI_vu', 'PSI_x', and if qgpv=True also 'momentum_term',
+        'thermal_term', 'residual'.
     """
-    # Handle 3D input by recursive call
-    if v.ndim == 3:
-        ntime, nlev, nlat = v.shape
-        if rad_heating is not None and latent_heating is not None:
-            h_kwargs = [{'rad_heating': rad_heating[t],
-                         'latent_heating': latent_heating[t]} for t in range(ntime)]
-        elif heating is not None:
-            h_kwargs = [{'heating': heating[t]} for t in range(ntime)]
-        else:
-            raise ValueError(
-                "Either 'heating' or both 'rad_heating' and 'latent_heating' required")
+    v = np.asarray(v)
+    temperature = np.asarray(temperature)
+    vt_eddy = np.asarray(vt_eddy)
+    vu_eddy = np.asarray(vu_eddy)
+    pressure = np.asarray(pressure)
+    latitude = np.asarray(latitude)
 
-        results = [solve_ke(v[t], temperature[t], vt_eddy[t], vu_eddy[t], pressure, latitude,
-                            qgpv=qgpv, solver=solver, omega=omega, tol=tol, max_iter=max_iter, **h_kwargs[t])
-                   for t in range(ntime)]
-        return {key: np.stack([r[key] for r in results], axis=0) for key in results[0].keys()}
+    if v.ndim not in (2, 3):
+        raise ValueError(f"v must be 2D or 3D, got {v.ndim}D")
 
-    # 2D mode - validate shapes
-    nlev, nlat = v.shape
-    _validate_shapes([
-        (temperature, (nlev, nlat), 'temperature'), (vt_eddy, (nlev, nlat), 'vt_eddy'),
-        (vu_eddy, (nlev, nlat), 'vu_eddy'), (pressure,
-                                             (nlev,), 'pressure'), (latitude, (nlat,), 'latitude')
-    ])
+    is_2d = v.ndim == 2
+    expected_shape = v.shape
+    nlev, nlat = expected_shape[-2], expected_shape[-1]
 
-    single_heating_mode = False
+    _validate_shapes(
+        [
+            (temperature, expected_shape, "temperature"),
+            (vt_eddy, expected_shape, "vt_eddy"),
+            (vu_eddy, expected_shape, "vu_eddy"),
+            (pressure, (nlev,), "pressure"),
+            (latitude, (nlat,), "latitude"),
+        ]
+    )
+
     if rad_heating is not None and latent_heating is not None:
-        _validate_shapes([(rad_heating, (nlev, nlat), 'rad_heating'),
-                         (latent_heating, (nlev, nlat), 'latent_heating')])
+        rad_heating = np.asarray(rad_heating)
+        latent_heating = np.asarray(latent_heating)
+        _validate_shapes(
+            [
+                (rad_heating, expected_shape, "rad_heating"),
+                (latent_heating, expected_shape, "latent_heating"),
+            ]
+        )
+        single_heating_mode = False
     elif heating is not None:
-        _validate_shapes([(heating, (nlev, nlat), 'heating')])
-        latent_heating, rad_heating, single_heating_mode = heating, np.zeros_like(
-            heating), True
+        heating = np.asarray(heating)
+        _validate_shapes([(heating, expected_shape, "heating")])
+        latent_heating = heating
+        rad_heating = np.zeros(expected_shape, dtype=np.float64)
+        single_heating_mode = True
     else:
         raise ValueError(
-            "Either 'heating' or both 'rad_heating' and 'latent_heating' required")
+            "Either 'heating' or both 'rad_heating' and 'latent_heating' required"
+        )
 
-    # Convert latitude to radians and prepare Fortran arrays
-    v_f, temp_f, lh_f, rh_f, vt_f, vu_f, p_f, phi_f = _to_fortran(
-        v, temperature, latent_heating, rad_heating, vt_eddy, vu_eddy, pressure, np.deg2rad(latitude))
+    v_c, temp_c, lh_c, rh_c, vt_c, vu_c, p_1d, phi_1d = _to_c_f64(
+        v,
+        temperature,
+        latent_heating,
+        rad_heating,
+        vt_eddy,
+        vu_eddy,
+        pressure,
+        np.deg2rad(latitude),
+    )
 
-    # Compute RHS components using Fortran - single call with both heating inputs
-    # Fortran computes all 6 components in one pass:
-    #   D_latent: Latent heating component
-    #   D_rad: Radiative heating component
-    #   D_vt: Eddy heat flux convergence (heating-independent)
-    #   D_vu: Eddy momentum flux convergence (heating-independent)
-    #   D_x: Friction term = -f * dF/dp (heating-independent)
-    #   F_friction: Friction force X = d(u'v'*cos²)/dφ / cos² - v̄*f [m/s²]
-    D_latent, D_rad, D_vt, D_vu, D_x, F_friction = KuoEliassen_module.compute_rhs_components(
-        v_f, temp_f, lh_f, rh_f, vt_f, vu_f, p_f, phi_f, 1)
-    D_total = D_latent + D_rad + D_vt + D_vu + D_x
+    v_3d = _as_3d_view(v_c, is_2d)
+    temp_3d = _as_3d_view(temp_c, is_2d)
+    lh_3d = _as_3d_view(lh_c, is_2d)
+    rh_3d = _as_3d_view(rh_c, is_2d)
+    vt_3d = _as_3d_view(vt_c, is_2d)
+    vu_3d = _as_3d_view(vu_c, is_2d)
 
-    # Build operator matrix using Fortran (COO format)
-    row_idx, col_idx, values, nnz = KuoEliassen_module.build_ke_operator_coo(
-        temp_f, p_f, phi_f, 1, nlev * nlat * 5)  # 5-point stencil
-    row_idx, col_idx, values = row_idx[:nnz], col_idx[:nnz], values[:nnz]
+    solver_norm = _normalize_solver(solver)
+    try:
+        result_3d = _kuoeliassen_rs.solve_ke_batch(
+            v_3d,
+            temp_3d,
+            lh_3d,
+            rh_3d,
+            vt_3d,
+            vu_3d,
+            p_1d,
+            phi_1d,
+            single_heating_mode,
+            qgpv,
+            solver_norm,
+            float(omega),
+            float(tol),
+            int(max_iter),
+        )
+    except NotImplementedError as exc:
+        if "BANDED_LU_SIZE_LIMIT" not in str(exc):
+            raise
+        result_3d = _solve_ke_scipy_fallback(
+            v_3d,
+            temp_3d,
+            lh_3d,
+            rh_3d,
+            vt_3d,
+            vu_3d,
+            p_1d,
+            phi_1d,
+            single_heating_mode,
+            qgpv,
+        )
 
-    # Prepare RHS vectors and solve
-    rhs_list = [D_latent, D_rad, D_vt, D_vu, D_x, D_total]
-    rhs_matrix = np.column_stack(
-        [rhs[:, :nlat].T.ravel('F') for rhs in rhs_list])
-
-    psi_solutions = _SOLVERS.get(solver, _solve_lu)(
-        rhs_matrix, omega=omega, tol=tol, max_iter=max_iter,
-        row_coo=row_idx, col_coo=col_idx, val_coo=values)
-
-    # Build result dictionary
-    psi_q = _reshape_solution(
-        psi_solutions[:, 0] + psi_solutions[:, 1], nlat, nlev)
-    result = {
-        'PSI': _reshape_solution(psi_solutions[:, -1], nlat, nlev), 'D': D_total, 'PSI_Q': psi_q,
-        'PSI_latent': np.zeros((nlev, nlat)) if single_heating_mode else _reshape_solution(psi_solutions[:, 0], nlat, nlev),
-        'PSI_rad': np.zeros((nlev, nlat)) if single_heating_mode else _reshape_solution(psi_solutions[:, 1], nlat, nlev),
-        'PSI_vt': _reshape_solution(psi_solutions[:, 2], nlat, nlev),
-        'PSI_vu': _reshape_solution(psi_solutions[:, 3], nlat, nlev),
-        'PSI_x': _reshape_solution(psi_solutions[:, 4], nlat, nlev)
-    }
-
-    if qgpv:
-        Q_total_f = np.asfortranarray(
-            latent_heating + rad_heating, dtype=np.float32)
-        F_friction_f = np.asfortranarray(F_friction, dtype=np.float32)
-        mt, tt = KuoEliassen_module.compute_qgpv_balance_terms(
-            temp_f, v_f, F_friction_f, Q_total_f, vt_f, vu_f, p_f, phi_f)
-        result.update(
-            {'momentum_term': mt, 'thermal_term': tt, 'residual': mt - tt})
-
-    return result
+    if is_2d:
+        return {key: val[0] for key, val in result_3d.items()}
+    return result_3d
 
 
 def solve_ke_LHS(
@@ -327,35 +431,21 @@ def solve_ke_LHS(
     temp_current: np.ndarray,
     pressure: np.ndarray,
     latitude: np.ndarray,
-    solver: str = 'lu',
+    solver: str = "lu",
     omega: float = 1.8,
     tol: float = 1e-8,
-    max_iter: int = 50000
-) -> Dict[str, np.ndarray]:
+    max_iter: int = 50000,
+) -> dict[str, np.ndarray]:
     """
-    Decompose streamfunction anomaly δΨ into stability and residual components.
+    Decompose streamfunction anomaly delta_PSI into stability and residual components.
 
     Solves the left-hand side (LHS) decomposition of the KE equation:
-        L_base * δΨ = δD - δL * Ψ_base - δL * δΨ
-
-    This function computes the last two terms on the RHS:
-        - δΨ_stability: L_base * δΨ_stability = -δL * Ψ_base
-        - δΨ_residual:  L_base * δΨ_residual = -δL * δΨ
-
-    The forcing component δΨ_forcing (first term, related to δD) can be derived as:
-        δΨ_forcing = δΨ_total - δΨ_stability - δΨ_residual
-    where δΨ_total = Ψ_current - Ψ_base
-
-    Physical interpretation:
-        - δL = L_current - L_base represents changes in the operator due to 
-          static stability changes (temperature structure changes)
-        - δΨ_stability: How operator changes affect the base state circulation
-        - δΨ_residual: Nonlinear interaction between operator and circulation changes
+        L_base * delta_PSI = delta_D - delta_L * PSI_base - delta_L * delta_PSI
 
     Parameters
     ----------
     psi_base : ndarray, shape (nlev, nlat) or (ntime, nlev, nlat)
-        Base period streamfunction (e.g., 1979 or multi-year mean) [kg/s]
+        Base period streamfunction [kg/s]
     temp_base : ndarray, shape (nlev, nlat) or (ntime, nlev, nlat)
         Base period temperature [K]
     psi_current : ndarray, shape (nlev, nlat) or (ntime, nlev, nlat)
@@ -378,94 +468,116 @@ def solve_ke_LHS(
     Returns
     -------
     result : dict
-        Dictionary containing:
-        - 'psi_stability': δΨ_stability - Static stability change component
-        - 'psi_residual': δΨ_residual - Residual/nonlinear component
-
-        Note: The forcing component can be computed as:
-              δΨ_forcing = (Ψ_current - Ψ_base) - δΨ_stability - δΨ_residual
-
-        For 3D input, all arrays have shape (ntime, nlev, nlat)
-
-    Notes
-    -----
-    This decomposition does NOT require D_base or D_current because:
-    - We only compute the operator-related terms (-δL * Ψ_base and -δL * δΨ)
-    - The forcing term δD can be obtained from the full solve_ke results
-    - This simplifies the interface when you only need LHS decomposition
-
-    For multi-year analysis:
-    - Use multi-year mean as base: psi_base = psi.mean(axis=0)
-    - Apply to each year's streamfunction
-
-    For reference year analysis (e.g., 1979):
-    - Use reference year fields as base
-    - Apply to subsequent years
-
-    Examples
-    --------
-    # Multi-year mean baseline
-    result_base = solve_ke(v, T_mean, vt_mean, vu_mean, p, lat, heating=Q_mean)
-    psi_base = result_base['PSI']
-    T_base = T_mean
-
-    result_curr = solve_ke(v_curr, T_curr, vt_curr, vu_curr, p, lat, heating=Q_curr)
-    psi_curr = result_curr['PSI']
-
-    decomp = solve_ke_LHS(psi_base, T_base, psi_curr, T_curr, p, lat)
-
-    # Compute forcing component
-    delta_psi = psi_curr - psi_base
-    psi_forcing = delta_psi - decomp['psi_stability'] - decomp['psi_residual']
+        Dictionary containing 'PSI_stability' and 'PSI_residual'.
     """
-    if psi_current.ndim == 3:
+    psi_base = np.asarray(psi_base)
+    temp_base = np.asarray(temp_base)
+    psi_current = np.asarray(psi_current)
+    temp_current = np.asarray(temp_current)
+    pressure = np.asarray(pressure)
+    latitude = np.asarray(latitude)
+
+    if psi_current.ndim not in (2, 3):
+        raise ValueError(f"psi_current must be 2D or 3D, got {psi_current.ndim}D")
+
+    is_2d = psi_current.ndim == 2
+    if is_2d:
+        nlev, nlat = psi_current.shape
+        _validate_shapes(
+            [
+                (psi_base, (nlev, nlat), "psi_base"),
+                (temp_base, (nlev, nlat), "temp_base"),
+                (psi_current, (nlev, nlat), "psi_current"),
+                (temp_current, (nlev, nlat), "temp_current"),
+                (pressure, (nlev,), "pressure"),
+                (latitude, (nlat,), "latitude"),
+            ]
+        )
+    else:
         ntime, nlev, nlat = psi_current.shape
-        _validate_shapes([(temp_current, (ntime, nlev, nlat), 'temp_current')])
-        for name, arr in [('psi_base', psi_base), ('temp_base', temp_base)]:
+        _validate_shapes([(temp_current, (ntime, nlev, nlat), "temp_current")])
+        for name, arr in [("psi_base", psi_base), ("temp_base", temp_base)]:
             if arr.ndim not in (2, 3):
                 raise ValueError(f"{name} must be 2D or 3D")
             expected = (ntime, nlev, nlat) if arr.ndim == 3 else (nlev, nlat)
             _validate_shapes([(arr, expected, name)])
+        _validate_shapes(
+            [
+                (pressure, (nlev,), "pressure"),
+                (latitude, (nlat,), "latitude"),
+            ]
+        )
 
-        results = [solve_ke_LHS(
-            psi_base[t] if psi_base.ndim == 3 else psi_base,
-            temp_base[t] if temp_base.ndim == 3 else temp_base,
-            psi_current[t], temp_current[t], pressure, latitude,
-            solver=solver, omega=omega, tol=tol, max_iter=max_iter) for t in range(ntime)]
-        return {key: np.stack([r[key] for r in results], axis=0) for key in results[0].keys()}
+    base_is_single = psi_base.ndim == 2 and temp_base.ndim == 2
 
-    nlev, nlat = psi_current.shape
-    _validate_shapes([
-        (psi_base, (nlev, nlat), 'psi_base'), (temp_base, (nlev, nlat), 'temp_base'),
-        (psi_current, (nlev, nlat), 'psi_current'), (temp_current,
-                                                     (nlev, nlat), 'temp_current'),
-        (pressure, (nlev,), 'pressure'), (latitude, (nlat,), 'latitude')
-    ])
+    psi_base_c, temp_base_c, psi_curr_c, temp_curr_c, p_1d, phi_1d = _to_c_f64(
+        psi_base,
+        temp_base,
+        psi_current,
+        temp_current,
+        pressure,
+        np.deg2rad(latitude),
+    )
 
-    tb_f, tc_f, p_f, phi_f = _to_fortran(
-        temp_base, temp_current, pressure, np.deg2rad(latitude))
-    n_total = nlev * nlat
+    psi_curr_3d = _as_3d_view(psi_curr_c, is_2d)
+    temp_curr_3d = _as_3d_view(temp_curr_c, is_2d)
 
-    def _build_op(temp_f):
-        row, col, val, nnz = KuoEliassen_module.build_ke_operator_coo(
-            temp_f, p_f, phi_f, 1, n_total * 5)   # 5-point stencil
-        return coo_matrix((val[:nnz], (row[:nnz], col[:nnz])), shape=(n_total, n_total)).tocsc(), row[:nnz], col[:nnz], val[:nnz]
+    if base_is_single:
+        psi_base_3d = psi_base_c[np.newaxis, :, :]
+        temp_base_3d = temp_base_c[np.newaxis, :, :]
+    else:
+        target_3d_shape = psi_curr_3d.shape
+        psi_base_3d = (
+            np.ascontiguousarray(
+                np.broadcast_to(psi_base_c[np.newaxis, :, :], target_3d_shape),
+                dtype=np.float64,
+            )
+            if psi_base_c.ndim == 2
+            else psi_base_c
+        )
+        temp_base_3d = (
+            np.ascontiguousarray(
+                np.broadcast_to(temp_base_c[np.newaxis, :, :], target_3d_shape),
+                dtype=np.float64,
+            )
+            if temp_base_c.ndim == 2
+            else temp_base_c
+        )
 
-    L_base_csc, row, col, val = _build_op(tb_f)
-    L_curr_csc, _, _, _ = _build_op(tc_f)
+    solver_norm = _normalize_solver(solver)
+    try:
+        psi_stab, psi_res = _kuoeliassen_rs.solve_ke_lhs_batch(
+            psi_base_3d,
+            temp_base_3d,
+            psi_curr_3d,
+            temp_curr_3d,
+            p_1d,
+            phi_1d,
+            base_is_single,
+            solver_norm,
+            float(omega),
+            float(tol),
+            int(max_iter),
+        )
+    except NotImplementedError as exc:
+        if "BANDED_LU_SIZE_LIMIT" not in str(exc):
+            raise
+        psi_stab, psi_res = _solve_ke_lhs_scipy_fallback(
+            psi_base_3d,
+            temp_base_3d,
+            psi_curr_3d,
+            temp_curr_3d,
+            p_1d,
+            phi_1d,
+            base_is_single,
+        )
 
-    delta_L = L_curr_csc - L_base_csc
-    rhs_mat = np.column_stack([
-        # Term 1: stability change effect -δL * Ψ_base (static stability change effect on base state)
-        -delta_L.dot(psi_base.T.ravel('F')),
-        # Term 2: residual/nonlinear term -δL * δΨ (residual/nonlinear term)
-        -delta_L.dot((psi_current - psi_base).T.ravel('F'))
-    ])
-
-    psi_sols = _SOLVERS.get(solver, _solve_lu)(
-        rhs_mat, omega=omega, tol=tol, max_iter=max_iter, row_coo=row, col_coo=col, val_coo=val)
-
+    if is_2d:
+        return {
+            "PSI_stability": psi_stab[0],
+            "PSI_residual": psi_res[0],
+        }
     return {
-        'PSI_stability': _reshape_solution(psi_sols[:, 0], nlat, nlev),
-        'PSI_residual': _reshape_solution(psi_sols[:, 1], nlat, nlev)
+        "PSI_stability": psi_stab,
+        "PSI_residual": psi_res,
     }

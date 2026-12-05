@@ -30,3 +30,16 @@ updates:
     commit-message:
       prefix: "ci"
       include: "scope"
+
+  # Rust dependencies via Cargo
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:30"
+      timezone: "UTC"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "deps"
+      include: "scope"

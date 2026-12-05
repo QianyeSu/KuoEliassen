@@ -10,6 +10,12 @@ __pycache__/
 *.dll
 *.pyd
 
+# Rust / Maturin build artifacts
+/target/
+rust/target/
+dist/
+wheelhouse/
+
 # Distribution / packaging
 .Python
 build/

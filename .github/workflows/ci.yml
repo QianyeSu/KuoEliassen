@@ -148,31 +148,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run pure-Rust workspace tests
-        shell: bash
         env:
           RUSTFLAGS: "-D warnings"
-        run: |
-          set -euo pipefail
-          PKGS=$(python3 -B - <<'PY'
-          import json, subprocess
-          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True))
-          args = []
-          for pkg in meta["packages"]:
-              is_cdylib = any("cdylib" in t.get("kind", []) for t in pkg["targets"])
-              has_ext = any(
-                  d["name"] == "pyo3" and "extension-module" in d.get("features", [])
-                  for d in pkg.get("dependencies", [])
-              )
-              if not (is_cdylib and has_ext):
-                  args.extend(["-p", pkg["name"]])
-          print(" ".join(args))
-          PY
-          )
-          if [ -n "$PKGS" ]; then
-            cargo test $PKGS
-          else
-            echo "No pure-Rust workspace crates outside PyO3 cdylib; verified via python-test."
-          fi
+        run: cargo test --profile fast-test --workspace --exclude kuoeliassen-py
 
   python-test:
     needs: changes

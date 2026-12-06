@@ -126,7 +126,7 @@ The solver produces meridional streamfunction fields that reveal Hadley and Ferr
 
 ### From PyPI (Recommended)
 
-Pre-built binary wheels are available for Python 3.9-3.14 on all major platforms:
+Pre-built binary wheels are available for Python 3.9-3.15 on all major platforms:
 
 ```bash
 pip install kuoeliassen
@@ -299,10 +299,10 @@ psi.plot()  # Easy visualization
 
 | Platform | Python Versions | Architecture | Status |
 |----------|----------------|--------------|--------|
-| Linux    | 3.9 - 3.14     | x86_64       | ✅ Tested |
-| macOS    | 3.9 - 3.14     | arm64 (M1/M2/M3) | ✅ Tested |
-| macOS    | 3.9 - 3.14     | x86_64 (Intel)   | ✅ Tested |
-| Windows  | 3.9 - 3.14     | x86_64       | ✅ Tested |
+| Linux    | 3.9 - 3.15     | x86_64       | ✅ Tested |
+| macOS    | 3.9 - 3.15     | arm64 (M1/M2/M3) | ✅ Tested |
+| macOS    | 3.9 - 3.15     | x86_64 (Intel)   | ✅ Tested |
+| Windows  | 3.9 - 3.15     | x86_64       | ✅ Tested |
 
 > [!NOTE]
 > **macOS Intel (x86_64) Support**: Binary wheels for macOS x86_64 (Intel processors) are now provided as of v0.2.4.

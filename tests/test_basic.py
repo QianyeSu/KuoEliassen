@@ -63,8 +63,8 @@ class TestPackageImports:
         )
         assert proc.returncode == 0, f"stderr: {proc.stderr}"
 
-    def test_python39_compatible_type_hints(self):
-        """Runtime type hints must evaluate cleanly without Python 3.10+ PEP 604 unions."""
+    def test_pep604_type_hints(self):
+        """Runtime type hints must evaluate cleanly using Python 3.10+ PEP 604 unions."""
         from kuoeliassen import solve_ke, solve_ke_LHS
         from kuoeliassen.xarray_interface import solve_ke_LHS_xarray, solve_ke_xarray
 
@@ -73,7 +73,7 @@ class TestPackageImports:
             assert hints
             for ann in getattr(fn, "__annotations__", {}).values():
                 if isinstance(ann, str):
-                    assert " | " not in ann
+                    assert "Optional[" not in ann and "Union[" not in ann
 
 
 class TestSolveKEBasic:

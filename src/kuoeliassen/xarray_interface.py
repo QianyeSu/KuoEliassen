@@ -5,7 +5,6 @@ xarray interface for KuoEliassen Solver
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Optional
 
 import numpy as np
 import xarray as xr
@@ -14,7 +13,7 @@ from .core import solve_ke, solve_ke_LHS
 from .utils import normalize_latitude, normalize_pressure
 
 
-def _compute_sort_order(values: np.ndarray) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+def _compute_sort_order(values: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Return (forward_order, inverse_order) to sort 1D array ascending, or (None, None) if already sorted."""
     if values.size <= 1 or bool(np.all(np.diff(values) >= 0)):
         return None, None
@@ -27,8 +26,8 @@ def _compute_sort_order(values: np.ndarray) -> tuple[Optional[np.ndarray], Optio
 def _extract_ordered_array(
     da: xr.DataArray,
     target_dims: Sequence[str],
-    p_order: Optional[np.ndarray],
-    lat_order: Optional[np.ndarray],
+    p_order: np.ndarray | None,
+    lat_order: np.ndarray | None,
 ) -> np.ndarray:
     """Transpose DataArray to target_dims and reorder spatial axes to ascending order."""
     if list(da.dims) != list(target_dims):
@@ -43,8 +42,8 @@ def _extract_ordered_array(
 
 def _restore_array_order(
     arr: np.ndarray,
-    inv_p: Optional[np.ndarray],
-    inv_lat: Optional[np.ndarray],
+    inv_p: np.ndarray | None,
+    inv_lat: np.ndarray | None,
     target_dims: Sequence[str],
     orig_dims: Sequence[str],
 ) -> np.ndarray:
@@ -88,9 +87,9 @@ def solve_ke_xarray(
     vu_eddy: xr.DataArray,
     pressure_dim: str = "level",
     latitude_dim: str = "lat",
-    heating: Optional[xr.DataArray] = None,
-    rad_heating: Optional[xr.DataArray] = None,
-    latent_heating: Optional[xr.DataArray] = None,
+    heating: xr.DataArray | None = None,
+    rad_heating: xr.DataArray | None = None,
+    latent_heating: xr.DataArray | None = None,
     qgpv: bool = False,
     solver: str = "lu",
     omega: float = 1.8,

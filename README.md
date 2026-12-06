@@ -27,7 +27,7 @@
 [![Build Status](https://github.com/QianyeSu/KuoEliassen/actions/workflows/build-wheels.yml/badge.svg)](https://github.com/QianyeSu/KuoEliassen/actions/workflows/build-wheels.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows-blue)](https://github.com/QianyeSu/KuoEliassen)
 [![License](https://img.shields.io/badge/License-BSD%203--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause)
-[![Python](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/downloads/)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/downloads/)
 
 A high-performance, production-ready solver for the **Kuo-Eliassen equation** describing meridional atmospheric circulation forced by diabatic heating and eddy fluxes. Combines a Pure-Rust computational backend (via PyO3) with an intuitive Python interface.
 
@@ -126,7 +126,7 @@ The solver produces meridional streamfunction fields that reveal Hadley and Ferr
 
 ### From PyPI (Recommended)
 
-Pre-built binary wheels are available for Python 3.9-3.15 on all major platforms:
+Pre-built binary wheels are available for Python 3.10-3.15 on all major platforms:
 
 ```bash
 pip install kuoeliassen
@@ -299,10 +299,10 @@ psi.plot()  # Easy visualization
 
 | Platform | Python Versions | Architecture | Status |
 |----------|----------------|--------------|--------|
-| Linux    | 3.9 - 3.15     | x86_64       | ✅ Tested |
-| macOS    | 3.9 - 3.15     | arm64 (M1/M2/M3) | ✅ Tested |
-| macOS    | 3.9 - 3.15     | x86_64 (Intel)   | ✅ Tested |
-| Windows  | 3.9 - 3.15     | x86_64       | ✅ Tested |
+| Linux    | 3.10 - 3.15    | x86_64       | ✅ Tested |
+| macOS    | 3.10 - 3.15    | arm64 (M1/M2/M3) | ✅ Tested |
+| macOS    | 3.10 - 3.15    | x86_64 (Intel)   | ✅ Tested |
+| Windows  | 3.10 - 3.15    | x86_64       | ✅ Tested |
 
 > [!NOTE]
 > **macOS Intel (x86_64) Support**: Binary wheels for macOS x86_64 (Intel processors) are now provided as of v0.2.4.
@@ -313,7 +313,7 @@ psi.plot()  # Easy visualization
 
 ## Requirements
 
-- **Python**: ≥ 3.9
+- **Python**: ≥ 3.10
 - **NumPy**: ≥ 1.24.0
 - **SciPy**: ≥ 1.7.0
 - **xarray**: ≥ 0.19.0 (optional, for labeled array interface)
@@ -323,7 +323,7 @@ psi.plot()  # Easy visualization
 For building from source, you'll need:
 - Rust toolchain (`rustup` / `cargo`)
 - `maturin` build backend
-- Python ≥ 3.9
+- Python ≥ 3.10
 
 ## License
 

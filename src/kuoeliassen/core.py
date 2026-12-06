@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Optional
 
 import numpy as np
 
@@ -51,9 +50,9 @@ def _as_3d_view(arr: np.ndarray, is_2d: bool) -> np.ndarray:
 
 def _solve_lu(
     rhs_matrix: np.ndarray,
-    row_coo: Optional[np.ndarray] = None,
-    col_coo: Optional[np.ndarray] = None,
-    val_coo: Optional[np.ndarray] = None,
+    row_coo: np.ndarray | None = None,
+    col_coo: np.ndarray | None = None,
+    val_coo: np.ndarray | None = None,
     **kwargs,
 ) -> np.ndarray:
     """LU decomposition fallback solver using SciPy SuperLU (lazy-imported)."""
@@ -72,9 +71,9 @@ def _solve_sor(
     omega: float = 1.8,
     tol: float = 1e-8,
     max_iter: int = 50000,
-    row_coo: Optional[np.ndarray] = None,
-    col_coo: Optional[np.ndarray] = None,
-    val_coo: Optional[np.ndarray] = None,
+    row_coo: np.ndarray | None = None,
+    col_coo: np.ndarray | None = None,
+    val_coo: np.ndarray | None = None,
     **kwargs,
 ) -> np.ndarray:
     """SOR (Successive Over-Relaxation) iterative solver via Rust COO routine."""
@@ -269,9 +268,9 @@ def solve_ke(
     vu_eddy: np.ndarray,
     pressure: np.ndarray,
     latitude: np.ndarray,
-    heating: Optional[np.ndarray] = None,
-    rad_heating: Optional[np.ndarray] = None,
-    latent_heating: Optional[np.ndarray] = None,
+    heating: np.ndarray | None = None,
+    rad_heating: np.ndarray | None = None,
+    latent_heating: np.ndarray | None = None,
     qgpv: bool = False,
     solver: str = "lu",
     omega: float = 1.8,

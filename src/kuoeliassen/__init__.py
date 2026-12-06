@@ -13,7 +13,7 @@ from .core import solve_ke, solve_ke_LHS
 try:
     __version__ = version("KuoEliassen")
 except PackageNotFoundError:
-    __version__ = "0.3.0"
+    __version__ = "0.3.1"
 
 __author__ = "Qianye Su"
 __all__ = ["solve_ke", "solve_ke_LHS", "solve_ke_LHS_xarray", "solve_ke_xarray"]

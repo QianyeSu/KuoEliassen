@@ -25,6 +25,217 @@ pub struct BatchSolveOutput {
     pub residual: Option<Vec<f64>>,
 }
 
+struct BatchChunk<'a> {
+    c_idx: usize,
+    psi: &'a mut [f64],
+    d_total: &'a mut [f64],
+    psi_q: &'a mut [f64],
+    psi_latent: &'a mut [f64],
+    psi_rad: &'a mut [f64],
+    psi_vt: &'a mut [f64],
+    psi_vu: &'a mut [f64],
+    psi_x: &'a mut [f64],
+    q_out: Option<(&'a mut [f64], &'a mut [f64], &'a mut [f64])>,
+}
+
+struct BatchStepScratch {
+    rhs_ws: RhsWorkspace,
+    stencil_ws: StencilWorkspace,
+    stencil: KeStencil,
+    qgpv_ws: Option<QgpvWorkspace>,
+    d_lat: Vec<f64>,
+    d_rad: Vec<f64>,
+    d_vt: Vec<f64>,
+    d_vu: Vec<f64>,
+    d_x: Vec<f64>,
+    f_fric: Vec<f64>,
+    q_tot: Vec<f64>,
+}
+
+impl BatchStepScratch {
+    fn new(
+        rhs_proto: &RhsWorkspace,
+        qgpv_proto: &Option<QgpvWorkspace>,
+        nlev: usize,
+        nlat: usize,
+        single_heating: bool,
+    ) -> Self {
+        let n = nlev * nlat;
+        let qgpv = qgpv_proto.is_some();
+        Self {
+            rhs_ws: rhs_proto.clone_for_thread(),
+            stencil_ws: StencilWorkspace::new(nlev, nlat),
+            stencil: KeStencil::zeros(nlev, nlat),
+            qgpv_ws: qgpv_proto.clone(),
+            d_lat: vec![0.0; n],
+            d_rad: vec![0.0; n],
+            d_vt: vec![0.0; n],
+            d_vu: vec![0.0; n],
+            d_x: vec![0.0; n],
+            f_fric: vec![0.0; n],
+            q_tot: if qgpv && !single_heating {
+                vec![0.0; n]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_step(
+        &mut self,
+        geom: &KeOperatorGeometry,
+        v_t: &[f64],
+        temp_t: &[f64],
+        lh_t: &[f64],
+        rh_t: &[f64],
+        vt_t: &[f64],
+        vu_t: &[f64],
+        p: &[f64],
+        single_heating: bool,
+        dtot_t: &mut [f64],
+    ) -> Result<(), KeError> {
+        compute_rhs_components_into(
+            &mut self.rhs_ws,
+            v_t,
+            lh_t,
+            rh_t,
+            vt_t,
+            vu_t,
+            p,
+            single_heating,
+            &mut self.d_lat,
+            &mut self.d_rad,
+            &mut self.d_vt,
+            &mut self.d_vu,
+            &mut self.d_x,
+            &mut self.f_fric,
+        )?;
+        let n = dtot_t.len();
+        if single_heating {
+            for idx in 0..n {
+                dtot_t[idx] = self.d_lat[idx] + self.d_vt[idx] + self.d_vu[idx] + self.d_x[idx];
+            }
+        } else {
+            for idx in 0..n {
+                dtot_t[idx] = self.d_lat[idx]
+                    + self.d_rad[idx]
+                    + self.d_vt[idx]
+                    + self.d_vu[idx]
+                    + self.d_x[idx];
+            }
+        }
+        build_ke_stencil_into(geom, temp_t, &mut self.stencil_ws, &mut self.stencil)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_qgpv_step(
+        &mut self,
+        q_out: &mut Option<(&mut [f64], &mut [f64], &mut [f64])>,
+        loff: usize,
+        n: usize,
+        temp_t: &[f64],
+        lh_t: &[f64],
+        rh_t: &[f64],
+        vt_t: &[f64],
+        vu_t: &[f64],
+        p: &[f64],
+        single_heating: bool,
+    ) -> Result<(), KeError> {
+        if let (Some((mt_c_t, tt_c_t, res_c_t)), Some(qws)) =
+            (q_out.as_mut(), self.qgpv_ws.as_mut())
+        {
+            let mt_t = &mut mt_c_t[loff..loff + n];
+            let tt_t = &mut tt_c_t[loff..loff + n];
+            let res_t = &mut res_c_t[loff..loff + n];
+            let q_in: &[f64] = if single_heating {
+                lh_t
+            } else {
+                for idx in 0..n {
+                    self.q_tot[idx] = lh_t[idx] + rh_t[idx];
+                }
+                &self.q_tot
+            };
+            compute_qgpv_balance_terms_into(
+                qws,
+                temp_t,
+                &self.f_fric,
+                q_in,
+                vt_t,
+                vu_t,
+                p,
+                mt_t,
+                tt_t,
+            )?;
+            for idx in 0..n {
+                res_t[idx] = mt_t[idx] - tt_t[idx];
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_batch_chunks<'a>(
+    chunk_elems: usize,
+    n_chunks: usize,
+    qgpv: bool,
+    psi: &'a mut [f64],
+    d_total: &'a mut [f64],
+    psi_q: &'a mut [f64],
+    psi_latent: &'a mut [f64],
+    psi_rad: &'a mut [f64],
+    psi_vt: &'a mut [f64],
+    psi_vu: &'a mut [f64],
+    psi_x: &'a mut [f64],
+    momentum_term: &'a mut [f64],
+    thermal_term: &'a mut [f64],
+    residual: &'a mut [f64],
+) -> Vec<BatchChunk<'a>> {
+    let qgpv_chunks: Vec<Option<(&mut [f64], &mut [f64], &mut [f64])>> = if qgpv {
+        momentum_term
+            .chunks_mut(chunk_elems)
+            .zip(thermal_term.chunks_mut(chunk_elems))
+            .zip(residual.chunks_mut(chunk_elems))
+            .map(|((m, t), r)| Some((m, t, r)))
+            .collect()
+    } else {
+        (0..n_chunks).map(|_| None).collect()
+    };
+
+    (0..n_chunks)
+        .zip(psi.chunks_mut(chunk_elems))
+        .zip(d_total.chunks_mut(chunk_elems))
+        .zip(psi_q.chunks_mut(chunk_elems))
+        .zip(psi_latent.chunks_mut(chunk_elems))
+        .zip(psi_rad.chunks_mut(chunk_elems))
+        .zip(psi_vt.chunks_mut(chunk_elems))
+        .zip(psi_vu.chunks_mut(chunk_elems))
+        .zip(psi_x.chunks_mut(chunk_elems))
+        .zip(qgpv_chunks)
+        .map(
+            |(
+                (
+                    (((((((c_idx, psi), d_total), psi_q), psi_latent), psi_rad), psi_vt), psi_vu),
+                    psi_x,
+                ),
+                q_out,
+            )| BatchChunk {
+                c_idx,
+                psi,
+                d_total,
+                psi_q,
+                psi_latent,
+                psi_rad,
+                psi_vt,
+                psi_vu,
+                psi_x,
+                q_out,
+            },
+        )
+        .collect()
+}
+
 /// Fused batch solver for the Kuo-Eliassen equation over `ntime` snapshots.
 ///
 /// All 3D inputs have C-contiguous `(ntime, nlev, nlat)` layout and `phi` is in radians.
@@ -112,19 +323,9 @@ pub fn solve_ke_batch(
     };
 
     if !use_sor {
-        struct ThreadScratch {
-            rhs_ws: RhsWorkspace,
-            stencil_ws: StencilWorkspace,
-            stencil: KeStencil,
-            lu: BandedLu,
-            qgpv_ws: Option<QgpvWorkspace>,
-            d_lat: Vec<f64>,
-            d_rad: Vec<f64>,
-            d_vt: Vec<f64>,
-            d_vu: Vec<f64>,
-            d_x: Vec<f64>,
-            f_fric: Vec<f64>,
-            q_tot: Vec<f64>,
+        struct LuBatchScratch {
+            step: BatchStepScratch,
+            lu: Option<BandedLu>,
             lu_buf: Vec<f64>,
         }
 
@@ -141,77 +342,36 @@ pub fn solve_ke_batch(
         let (chunk_t, n_chunks) = chunk_count(max_workers);
         let chunk_elems = chunk_t * n;
 
-        let mut psi_c: Vec<&mut [f64]> = psi.chunks_mut(chunk_elems).collect();
-        let mut dtot_c: Vec<&mut [f64]> = d_total.chunks_mut(chunk_elems).collect();
-        let mut pq_c: Vec<&mut [f64]> = psi_q.chunks_mut(chunk_elems).collect();
-        let mut plat_c: Vec<&mut [f64]> = psi_latent.chunks_mut(chunk_elems).collect();
-        let mut prad_c: Vec<&mut [f64]> = psi_rad.chunks_mut(chunk_elems).collect();
-        let mut pvt_c: Vec<&mut [f64]> = psi_vt.chunks_mut(chunk_elems).collect();
-        let mut pvu_c: Vec<&mut [f64]> = psi_vu.chunks_mut(chunk_elems).collect();
-        let mut px_c: Vec<&mut [f64]> = psi_x.chunks_mut(chunk_elems).collect();
-
-        let mut qgpv_out: Vec<Option<(&mut [f64], &mut [f64], &mut [f64])>> = if qgpv {
-            momentum_term
-                .chunks_mut(chunk_elems)
-                .zip(thermal_term.chunks_mut(chunk_elems))
-                .zip(residual.chunks_mut(chunk_elems))
-                .map(|((m, t), r)| Some((m, t, r)))
-                .collect()
-        } else {
-            (0..n_chunks).map(|_| None).collect()
-        };
-
-        let tasks: Vec<_> = (0..n_chunks)
-            .zip(psi_c.iter_mut())
-            .zip(dtot_c.iter_mut())
-            .zip(pq_c.iter_mut())
-            .zip(plat_c.iter_mut())
-            .zip(prad_c.iter_mut())
-            .zip(pvt_c.iter_mut())
-            .zip(pvu_c.iter_mut())
-            .zip(px_c.iter_mut())
-            .zip(qgpv_out.iter_mut())
-            .map(|(((((((((c_idx, a), b), c), d), e), f), g), h), q)| {
-                (c_idx, a, b, c, d, e, f, g, h, q)
-            })
-            .collect();
+        let tasks = build_batch_chunks(
+            chunk_elems,
+            n_chunks,
+            qgpv,
+            &mut psi,
+            &mut d_total,
+            &mut psi_q,
+            &mut psi_latent,
+            &mut psi_rad,
+            &mut psi_vt,
+            &mut psi_vu,
+            &mut psi_x,
+            &mut momentum_term,
+            &mut thermal_term,
+            &mut residual,
+        );
 
         tasks.into_par_iter().try_for_each_init(
-            || ThreadScratch {
-                rhs_ws: rhs_proto.clone_for_thread(),
-                stencil_ws: StencilWorkspace::new(nlev, nlat),
-                stencil: KeStencil::zeros(nlev, nlat),
-                lu: BandedLu::new_workspace(nlev, nlat).expect("banded LU size pre-checked"),
-                qgpv_ws: qgpv_proto.clone(),
-                d_lat: vec![0.0; n],
-                d_rad: vec![0.0; n],
-                d_vt: vec![0.0; n],
-                d_vu: vec![0.0; n],
-                d_x: vec![0.0; n],
-                f_fric: vec![0.0; n],
-                q_tot: if qgpv && !single_heating {
-                    vec![0.0; n]
-                } else {
-                    Vec::new()
-                },
+            || LuBatchScratch {
+                step: BatchStepScratch::new(&rhs_proto, &qgpv_proto, nlev, nlat, single_heating),
+                lu: None,
                 lu_buf: vec![0.0; n * nrhs],
             },
-            |sc,
-             (
-                c_idx,
-                psi_c_t,
-                dtot_c_t,
-                pq_c_t,
-                plat_c_t,
-                prad_c_t,
-                pvt_c_t,
-                pvu_c_t,
-                px_c_t,
-                q_out,
-            )|
-             -> Result<(), KeError> {
-                let t_start = c_idx * chunk_t;
-                let local_cnt = psi_c_t.len() / n;
+            |sc, mut chunk| -> Result<(), KeError> {
+                let lu = match sc.lu.as_mut() {
+                    Some(lu) => lu,
+                    None => sc.lu.insert(BandedLu::new_workspace(nlev, nlat)?),
+                };
+                let t_start = chunk.c_idx * chunk_t;
+                let local_cnt = chunk.psi.len() / n;
                 for lt in 0..local_cnt {
                     let t = t_start + lt;
                     let off = t * n;
@@ -224,65 +384,51 @@ pub fn solve_ke_batch(
                     let vt_t = &vt_eddy[off..off + n];
                     let vu_t = &vu_eddy[off..off + n];
 
-                    let psi_t = &mut psi_c_t[loff..loff + n];
-                    let dtot_t = &mut dtot_c_t[loff..loff + n];
-                    let pq_t = &mut pq_c_t[loff..loff + n];
-                    let plat_t = &mut plat_c_t[loff..loff + n];
-                    let prad_t = &mut prad_c_t[loff..loff + n];
-                    let pvt_t = &mut pvt_c_t[loff..loff + n];
-                    let pvu_t = &mut pvu_c_t[loff..loff + n];
-                    let px_t = &mut px_c_t[loff..loff + n];
+                    let psi_t = &mut chunk.psi[loff..loff + n];
+                    let dtot_t = &mut chunk.d_total[loff..loff + n];
+                    let pq_t = &mut chunk.psi_q[loff..loff + n];
+                    let plat_t = &mut chunk.psi_latent[loff..loff + n];
+                    let prad_t = &mut chunk.psi_rad[loff..loff + n];
+                    let pvt_t = &mut chunk.psi_vt[loff..loff + n];
+                    let pvu_t = &mut chunk.psi_vu[loff..loff + n];
+                    let px_t = &mut chunk.psi_x[loff..loff + n];
 
-                    compute_rhs_components_into(
-                        &mut sc.rhs_ws,
+                    sc.step.prepare_step(
+                        &geom,
                         v_t,
+                        temp_t,
                         lh_t,
                         rh_t,
                         vt_t,
                         vu_t,
                         p,
                         single_heating,
-                        &mut sc.d_lat,
-                        &mut sc.d_rad,
-                        &mut sc.d_vt,
-                        &mut sc.d_vu,
-                        &mut sc.d_x,
-                        &mut sc.f_fric,
+                        dtot_t,
                     )?;
+                    lu.factorize_into(&sc.step.stencil)?;
 
                     if single_heating {
-                        for idx in 0..n {
-                            dtot_t[idx] = sc.d_lat[idx] + sc.d_vt[idx] + sc.d_vu[idx] + sc.d_x[idx];
-                        }
-                    } else {
-                        for idx in 0..n {
-                            dtot_t[idx] = sc.d_lat[idx]
-                                + sc.d_rad[idx]
-                                + sc.d_vt[idx]
-                                + sc.d_vu[idx]
-                                + sc.d_x[idx];
-                        }
-                    }
-
-                    build_ke_stencil_into(&geom, temp_t, &mut sc.stencil_ws, &mut sc.stencil)?;
-                    sc.lu.factorize_into(&sc.stencil)?;
-
-                    if single_heating {
-                        let rhs_refs: [&[f64]; 4] = [&sc.d_lat, &sc.d_vt, &sc.d_vu, &sc.d_x];
-                        sc.lu.pack_rhs(&rhs_refs, &mut sc.lu_buf);
-                        sc.lu.solve_interleaved(&mut sc.lu_buf, 4)?;
+                        let rhs_refs: [&[f64]; 4] =
+                            [&sc.step.d_lat, &sc.step.d_vt, &sc.step.d_vu, &sc.step.d_x];
+                        lu.pack_rhs(&rhs_refs, &mut sc.lu_buf);
+                        lu.solve_interleaved(&mut sc.lu_buf, 4)?;
                         let mut sol_refs: [&mut [f64]; 4] = [pq_t, pvt_t, pvu_t, px_t];
-                        sc.lu.unpack_solutions(&sc.lu_buf, &mut sol_refs);
+                        lu.unpack_solutions(&sc.lu_buf, &mut sol_refs);
                         for idx in 0..n {
                             psi_t[idx] = pq_t[idx] + pvt_t[idx] + pvu_t[idx] + px_t[idx];
                         }
                     } else {
-                        let rhs_refs: [&[f64]; 5] =
-                            [&sc.d_lat, &sc.d_rad, &sc.d_vt, &sc.d_vu, &sc.d_x];
-                        sc.lu.pack_rhs(&rhs_refs, &mut sc.lu_buf);
-                        sc.lu.solve_interleaved(&mut sc.lu_buf, 5)?;
+                        let rhs_refs: [&[f64]; 5] = [
+                            &sc.step.d_lat,
+                            &sc.step.d_rad,
+                            &sc.step.d_vt,
+                            &sc.step.d_vu,
+                            &sc.step.d_x,
+                        ];
+                        lu.pack_rhs(&rhs_refs, &mut sc.lu_buf);
+                        lu.solve_interleaved(&mut sc.lu_buf, 5)?;
                         let mut sol_refs: [&mut [f64]; 5] = [plat_t, prad_t, pvt_t, pvu_t, px_t];
-                        sc.lu.unpack_solutions(&sc.lu_buf, &mut sol_refs);
+                        lu.unpack_solutions(&sc.lu_buf, &mut sol_refs);
                         for idx in 0..n {
                             let q_sum = plat_t[idx] + prad_t[idx];
                             pq_t[idx] = q_sum;
@@ -290,26 +436,18 @@ pub fn solve_ke_batch(
                         }
                     }
 
-                    if let Some((mt_c_t, tt_c_t, res_c_t)) = q_out.as_mut() {
-                        let mt_t = &mut mt_c_t[loff..loff + n];
-                        let tt_t = &mut tt_c_t[loff..loff + n];
-                        let res_t = &mut res_c_t[loff..loff + n];
-                        let q_in: &[f64] = if single_heating {
-                            lh_t
-                        } else {
-                            for idx in 0..n {
-                                sc.q_tot[idx] = lh_t[idx] + rh_t[idx];
-                            }
-                            &sc.q_tot
-                        };
-                        let qws = sc.qgpv_ws.as_mut().expect("qgpv workspace initialized");
-                        compute_qgpv_balance_terms_into(
-                            qws, temp_t, &sc.f_fric, q_in, vt_t, vu_t, p, mt_t, tt_t,
-                        )?;
-                        for idx in 0..n {
-                            res_t[idx] = mt_t[idx] - tt_t[idx];
-                        }
-                    }
+                    sc.step.finish_qgpv_step(
+                        &mut chunk.q_out,
+                        loff,
+                        n,
+                        temp_t,
+                        lh_t,
+                        rh_t,
+                        vt_t,
+                        vu_t,
+                        p,
+                        single_heating,
+                    )?;
                 }
 
                 Ok(())
@@ -439,93 +577,32 @@ pub fn solve_ke_batch(
         }
     } else {
         // 3D batch SOR: coarse chunks across ntime, zero rhs_all/sol_all/systems bloat
-        struct SorBatchScratch {
-            rhs_ws: RhsWorkspace,
-            stencil_ws: StencilWorkspace,
-            stencil: KeStencil,
-            qgpv_ws: Option<QgpvWorkspace>,
-            d_lat: Vec<f64>,
-            d_rad: Vec<f64>,
-            d_vt: Vec<f64>,
-            d_vu: Vec<f64>,
-            d_x: Vec<f64>,
-            f_fric: Vec<f64>,
-            q_tot: Vec<f64>,
-        }
-
         let max_workers = ntime.min(rayon::current_num_threads()).min(4);
         let (chunk_t, n_chunks) = chunk_count(max_workers);
         let chunk_elems = chunk_t * n;
 
-        let mut psi_c: Vec<&mut [f64]> = psi.chunks_mut(chunk_elems).collect();
-        let mut dtot_c: Vec<&mut [f64]> = d_total.chunks_mut(chunk_elems).collect();
-        let mut pq_c: Vec<&mut [f64]> = psi_q.chunks_mut(chunk_elems).collect();
-        let mut plat_c: Vec<&mut [f64]> = psi_latent.chunks_mut(chunk_elems).collect();
-        let mut prad_c: Vec<&mut [f64]> = psi_rad.chunks_mut(chunk_elems).collect();
-        let mut pvt_c: Vec<&mut [f64]> = psi_vt.chunks_mut(chunk_elems).collect();
-        let mut pvu_c: Vec<&mut [f64]> = psi_vu.chunks_mut(chunk_elems).collect();
-        let mut px_c: Vec<&mut [f64]> = psi_x.chunks_mut(chunk_elems).collect();
-
-        let mut qgpv_out: Vec<Option<(&mut [f64], &mut [f64], &mut [f64])>> = if qgpv {
-            momentum_term
-                .chunks_mut(chunk_elems)
-                .zip(thermal_term.chunks_mut(chunk_elems))
-                .zip(residual.chunks_mut(chunk_elems))
-                .map(|((m, t), r)| Some((m, t, r)))
-                .collect()
-        } else {
-            (0..n_chunks).map(|_| None).collect()
-        };
-
-        let tasks: Vec<_> = (0..n_chunks)
-            .zip(psi_c.iter_mut())
-            .zip(dtot_c.iter_mut())
-            .zip(pq_c.iter_mut())
-            .zip(plat_c.iter_mut())
-            .zip(prad_c.iter_mut())
-            .zip(pvt_c.iter_mut())
-            .zip(pvu_c.iter_mut())
-            .zip(px_c.iter_mut())
-            .zip(qgpv_out.iter_mut())
-            .map(|(((((((((c_idx, a), b), c), d), e), f), g), h), q)| {
-                (c_idx, a, b, c, d, e, f, g, h, q)
-            })
-            .collect();
+        let tasks = build_batch_chunks(
+            chunk_elems,
+            n_chunks,
+            qgpv,
+            &mut psi,
+            &mut d_total,
+            &mut psi_q,
+            &mut psi_latent,
+            &mut psi_rad,
+            &mut psi_vt,
+            &mut psi_vu,
+            &mut psi_x,
+            &mut momentum_term,
+            &mut thermal_term,
+            &mut residual,
+        );
 
         tasks.into_par_iter().try_for_each_init(
-            || SorBatchScratch {
-                rhs_ws: rhs_proto.clone_for_thread(),
-                stencil_ws: StencilWorkspace::new(nlev, nlat),
-                stencil: KeStencil::zeros(nlev, nlat),
-                qgpv_ws: qgpv_proto.clone(),
-                d_lat: vec![0.0; n],
-                d_rad: vec![0.0; n],
-                d_vt: vec![0.0; n],
-                d_vu: vec![0.0; n],
-                d_x: vec![0.0; n],
-                f_fric: vec![0.0; n],
-                q_tot: if qgpv && !single_heating {
-                    vec![0.0; n]
-                } else {
-                    Vec::new()
-                },
-            },
-            |sc,
-             (
-                c_idx,
-                psi_c_t,
-                dtot_c_t,
-                pq_c_t,
-                plat_c_t,
-                prad_c_t,
-                pvt_c_t,
-                pvu_c_t,
-                px_c_t,
-                q_out,
-            )|
-             -> Result<(), KeError> {
-                let t_start = c_idx * chunk_t;
-                let local_cnt = psi_c_t.len() / n;
+            || BatchStepScratch::new(&rhs_proto, &qgpv_proto, nlev, nlat, single_heating),
+            |sc, mut chunk| -> Result<(), KeError> {
+                let t_start = chunk.c_idx * chunk_t;
+                let local_cnt = chunk.psi.len() / n;
                 for lt in 0..local_cnt {
                     let t = t_start + lt;
                     let off = t * n;
@@ -538,47 +615,27 @@ pub fn solve_ke_batch(
                     let vt_t = &vt_eddy[off..off + n];
                     let vu_t = &vu_eddy[off..off + n];
 
-                    let psi_t = &mut psi_c_t[loff..loff + n];
-                    let dtot_t = &mut dtot_c_t[loff..loff + n];
-                    let pq_t = &mut pq_c_t[loff..loff + n];
-                    let plat_t = &mut plat_c_t[loff..loff + n];
-                    let prad_t = &mut prad_c_t[loff..loff + n];
-                    let pvt_t = &mut pvt_c_t[loff..loff + n];
-                    let pvu_t = &mut pvu_c_t[loff..loff + n];
-                    let px_t = &mut px_c_t[loff..loff + n];
+                    let psi_t = &mut chunk.psi[loff..loff + n];
+                    let dtot_t = &mut chunk.d_total[loff..loff + n];
+                    let pq_t = &mut chunk.psi_q[loff..loff + n];
+                    let plat_t = &mut chunk.psi_latent[loff..loff + n];
+                    let prad_t = &mut chunk.psi_rad[loff..loff + n];
+                    let pvt_t = &mut chunk.psi_vt[loff..loff + n];
+                    let pvu_t = &mut chunk.psi_vu[loff..loff + n];
+                    let px_t = &mut chunk.psi_x[loff..loff + n];
 
-                    compute_rhs_components_into(
-                        &mut sc.rhs_ws,
+                    sc.prepare_step(
+                        &geom,
                         v_t,
+                        temp_t,
                         lh_t,
                         rh_t,
                         vt_t,
                         vu_t,
                         p,
                         single_heating,
-                        &mut sc.d_lat,
-                        &mut sc.d_rad,
-                        &mut sc.d_vt,
-                        &mut sc.d_vu,
-                        &mut sc.d_x,
-                        &mut sc.f_fric,
+                        dtot_t,
                     )?;
-
-                    if single_heating {
-                        for idx in 0..n {
-                            dtot_t[idx] = sc.d_lat[idx] + sc.d_vt[idx] + sc.d_vu[idx] + sc.d_x[idx];
-                        }
-                    } else {
-                        for idx in 0..n {
-                            dtot_t[idx] = sc.d_lat[idx]
-                                + sc.d_rad[idx]
-                                + sc.d_vt[idx]
-                                + sc.d_vu[idx]
-                                + sc.d_x[idx];
-                        }
-                    }
-
-                    build_ke_stencil_into(&geom, temp_t, &mut sc.stencil_ws, &mut sc.stencil)?;
                     let sys = SorKeSystem::from_stencil(&sc.stencil, omega);
 
                     if single_heating {
@@ -665,26 +722,18 @@ pub fn solve_ke_batch(
                         }
                     }
 
-                    if let Some((mt_c_t, tt_c_t, res_c_t)) = q_out.as_mut() {
-                        let mt_t = &mut mt_c_t[loff..loff + n];
-                        let tt_t = &mut tt_c_t[loff..loff + n];
-                        let res_t = &mut res_c_t[loff..loff + n];
-                        let q_in: &[f64] = if single_heating {
-                            lh_t
-                        } else {
-                            for idx in 0..n {
-                                sc.q_tot[idx] = lh_t[idx] + rh_t[idx];
-                            }
-                            &sc.q_tot
-                        };
-                        let qws = sc.qgpv_ws.as_mut().expect("qgpv workspace initialized");
-                        compute_qgpv_balance_terms_into(
-                            qws, temp_t, &sc.f_fric, q_in, vt_t, vu_t, p, mt_t, tt_t,
-                        )?;
-                        for idx in 0..n {
-                            res_t[idx] = mt_t[idx] - tt_t[idx];
-                        }
-                    }
+                    sc.finish_qgpv_step(
+                        &mut chunk.q_out,
+                        loff,
+                        n,
+                        temp_t,
+                        lh_t,
+                        rh_t,
+                        vt_t,
+                        vu_t,
+                        p,
+                        single_heating,
+                    )?;
                 }
 
                 Ok(())
@@ -838,7 +887,7 @@ pub fn solve_ke_lhs_batch(
                 ws: StencilWorkspace,
                 stencil_base: KeStencil,
                 stencil_curr: KeStencil,
-                lu_base: BandedLu,
+                lu_base: Option<BandedLu>,
                 rhs_stab: Vec<f64>,
                 rhs_res: Vec<f64>,
                 lu_buf: Vec<f64>,
@@ -868,13 +917,16 @@ pub fn solve_ke_lhs_batch(
                     ws: StencilWorkspace::new(nlev, nlat),
                     stencil_base: KeStencil::zeros(nlev, nlat),
                     stencil_curr: KeStencil::zeros(nlev, nlat),
-                    lu_base: BandedLu::new_workspace(nlev, nlat)
-                        .expect("banded LU size pre-checked"),
+                    lu_base: None,
                     rhs_stab: vec![0.0; n],
                     rhs_res: vec![0.0; n],
                     lu_buf: vec![0.0; n * 2],
                 },
                 |sc, (c_idx, stab_c_t, res_c_t)| -> Result<(), KeError> {
+                    let lu_base = match sc.lu_base.as_mut() {
+                        Some(lu) => lu,
+                        None => sc.lu_base.insert(BandedLu::new_workspace(nlev, nlat)?),
+                    };
                     let t_start = c_idx * chunk_t;
                     let local_cnt = stab_c_t.len() / n;
                     for lt in 0..local_cnt {
@@ -900,13 +952,13 @@ pub fn solve_ke_lhs_batch(
                             &mut sc.rhs_stab,
                             &mut sc.rhs_res,
                         );
-                        sc.lu_base.factorize_into(&sc.stencil_base)?;
+                        lu_base.factorize_into(&sc.stencil_base)?;
                         let rhs_refs: [&[f64]; 2] = [&sc.rhs_stab, &sc.rhs_res];
-                        sc.lu_base.pack_rhs(&rhs_refs, &mut sc.lu_buf);
-                        sc.lu_base.solve_interleaved(&mut sc.lu_buf, 2)?;
+                        lu_base.pack_rhs(&rhs_refs, &mut sc.lu_buf);
+                        lu_base.solve_interleaved(&mut sc.lu_buf, 2)?;
                         let mut sol_refs: [&mut [f64]; 2] =
                             [&mut stab_c_t[loff..loff + n], &mut res_c_t[loff..loff + n]];
-                        sc.lu_base.unpack_solutions(&sc.lu_buf, &mut sol_refs);
+                        lu_base.unpack_solutions(&sc.lu_buf, &mut sol_refs);
                     }
                     Ok(())
                 },

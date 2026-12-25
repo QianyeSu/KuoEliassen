@@ -9,3 +9,6 @@ description = "Pure-Rust numerical core for the Kuo-Eliassen meridional circulat
 
 [dependencies]
 rayon.workspace = true
+
+[lints]
+workspace = true

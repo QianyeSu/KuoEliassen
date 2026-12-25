@@ -42,10 +42,12 @@ enum ArrayBuf1<'py, T: numpy::Element> {
 }
 
 impl<'py, T: numpy::Element + Copy> ArrayBuf1<'py, T> {
-    fn as_slice(&self) -> &[T] {
+    fn as_slice(&self) -> PyResult<&[T]> {
         match self {
-            ArrayBuf1::Borrowed(arr) => arr.as_slice().expect("checked contiguous"),
-            ArrayBuf1::Owned(v) => v.as_slice(),
+            ArrayBuf1::Borrowed(arr) => arr
+                .as_slice()
+                .map_err(|e| PyValueError::new_err(e.to_string())),
+            ArrayBuf1::Owned(v) => Ok(v.as_slice()),
         }
     }
 }
@@ -62,10 +64,12 @@ impl<'py> ArrayBuf2<'py> {
         }
     }
 
-    fn as_slice(&self) -> &[f64] {
+    fn as_slice(&self) -> PyResult<&[f64]> {
         match self {
-            ArrayBuf2::Borrowed(arr, _) => arr.as_slice().expect("checked C-contiguous"),
-            ArrayBuf2::Owned(v, _) => v.as_slice(),
+            ArrayBuf2::Borrowed(arr, _) => arr
+                .as_slice()
+                .map_err(|e| PyValueError::new_err(e.to_string())),
+            ArrayBuf2::Owned(v, _) => Ok(v.as_slice()),
         }
     }
 }
@@ -82,10 +86,12 @@ impl<'py> ArrayBuf3<'py> {
         }
     }
 
-    fn as_slice(&self) -> &[f64] {
+    fn as_slice(&self) -> PyResult<&[f64]> {
         match self {
-            ArrayBuf3::Borrowed(arr, _) => arr.as_slice().expect("checked C-contiguous"),
-            ArrayBuf3::Owned(v, _) => v.as_slice(),
+            ArrayBuf3::Borrowed(arr, _) => arr
+                .as_slice()
+                .map_err(|e| PyValueError::new_err(e.to_string())),
+            ArrayBuf3::Owned(v, _) => Ok(v.as_slice()),
         }
     }
 }
@@ -264,8 +270,8 @@ fn vertical_gradient<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let f_buf = extract_1d_f64(py, field, "field")?;
     let p_buf = extract_1d_f64(py, p, "p")?;
-    let f_s = f_buf.as_slice();
-    let p_s = p_buf.as_slice();
+    let f_s = f_buf.as_slice()?;
+    let p_s = p_buf.as_slice()?;
     if f_s.len() != p_s.len() {
         return Err(PyValueError::new_err("field and p length mismatch"));
     }
@@ -281,7 +287,7 @@ fn meridional_gradient_coeff<'py>(
     phi: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let phi_buf = extract_1d_f64(py, phi, "phi")?;
-    let phi_s = phi_buf.as_slice();
+    let phi_s = phi_buf.as_slice()?;
     let mut out = vec![0.0; phi_s.len()];
     py.detach(|| core_meridional_gradient_coeff(phi_s, &mut out))
         .map_err(ke_err_to_py)?;
@@ -298,13 +304,13 @@ fn meridional_gradient_2d<'py>(
     let f_buf = extract_2d_f64(py, field, "field")?;
     let phi_buf = extract_1d_f64(py, phi, "phi")?;
     let [nlev, nlat] = f_buf.shape();
-    let phi_s = phi_buf.as_slice();
+    let phi_s = phi_buf.as_slice()?;
     if nlat != phi_s.len() {
         return Err(PyValueError::new_err(
             "field latitude dimension and phi length mismatch",
         ));
     }
-    let f_s = f_buf.as_slice();
+    let f_s = f_buf.as_slice()?;
     let mut grad = vec![0.0; nlev * nlat];
     py.detach(|| core_meridional_gradient_2d(f_s, phi_s, radius, nlev, nlat, &mut grad))
         .map_err(ke_err_to_py)?;
@@ -320,13 +326,13 @@ fn vertical_gradient_2d<'py>(
     let f_buf = extract_2d_f64(py, field, "field")?;
     let p_buf = extract_1d_f64(py, p, "p")?;
     let [nlev, nlat] = f_buf.shape();
-    let p_s = p_buf.as_slice();
+    let p_s = p_buf.as_slice()?;
     if nlev != p_s.len() {
         return Err(PyValueError::new_err(
             "field level dimension and p length mismatch",
         ));
     }
-    let f_s = f_buf.as_slice();
+    let f_s = f_buf.as_slice()?;
     let mut grad = vec![0.0; nlev * nlat];
     py.detach(|| core_vertical_gradient_2d(f_s, p_s, nlev, nlat, &mut grad))
         .map_err(ke_err_to_py)?;
@@ -369,22 +375,22 @@ fn compute_rhs_components<'py>(
         || r_b.shape() != [nlev, nlat]
         || vt_b.shape() != [nlev, nlat]
         || vu_b.shape() != [nlev, nlat]
-        || p_b.as_slice().len() != nlev
-        || phi_b.as_slice().len() != nlat
+        || p_b.as_slice()?.len() != nlev
+        || phi_b.as_slice()?.len() != nlat
     {
         return Err(PyValueError::new_err(
             "compute_rhs_components input shape mismatch",
         ));
     }
 
-    let v_s = v_b.as_slice();
-    let t_s = t_b.as_slice();
-    let l_s = l_b.as_slice();
-    let r_s = r_b.as_slice();
-    let vt_s = vt_b.as_slice();
-    let vu_s = vu_b.as_slice();
-    let p_s = p_b.as_slice();
-    let phi_s = phi_b.as_slice();
+    let v_s = v_b.as_slice()?;
+    let t_s = t_b.as_slice()?;
+    let l_s = l_b.as_slice()?;
+    let r_s = r_b.as_slice()?;
+    let vt_s = vt_b.as_slice()?;
+    let vu_s = vu_b.as_slice()?;
+    let p_s = p_b.as_slice()?;
+    let phi_s = phi_b.as_slice()?;
 
     let out = py
         .detach(|| {
@@ -427,7 +433,7 @@ fn build_ke_operator_coo<'py>(
     let p_b = extract_1d_f64(py, p, "p")?;
     let phi_b = extract_1d_f64(py, phi, "phi")?;
     let [nlev, nlat] = t_b.shape();
-    if p_b.as_slice().len() != nlev || phi_b.as_slice().len() != nlat {
+    if p_b.as_slice()?.len() != nlev || phi_b.as_slice()?.len() != nlat {
         return Err(PyValueError::new_err(
             "build_ke_operator_coo input shape mismatch",
         ));
@@ -437,9 +443,9 @@ fn build_ke_operator_coo<'py>(
     let mut col = vec![0i32; max_nnz_u];
     let mut values = vec![0.0f64; max_nnz_u];
 
-    let t_s = t_b.as_slice();
-    let p_s = p_b.as_slice();
-    let phi_s = phi_b.as_slice();
+    let t_s = t_b.as_slice()?;
+    let p_s = p_b.as_slice()?;
+    let phi_s = phi_b.as_slice()?;
     let nnz = py
         .detach(|| {
             core_build_ke_operator_coo(
@@ -493,22 +499,22 @@ fn compute_qgpv_balance_terms<'py>(
         || q_b.shape() != [nlev, nlat]
         || vt_b.shape() != [nlev, nlat]
         || vu_b.shape() != [nlev, nlat]
-        || p_b.as_slice().len() != nlev
-        || phi_b.as_slice().len() != nlat
+        || p_b.as_slice()?.len() != nlev
+        || phi_b.as_slice()?.len() != nlat
     {
         return Err(PyValueError::new_err(
             "compute_qgpv_balance_terms shape mismatch",
         ));
     }
 
-    let t_s = t_b.as_slice();
-    let v_s = v_b.as_slice();
-    let ff_s = ff_b.as_slice();
-    let q_s = q_b.as_slice();
-    let vt_s = vt_b.as_slice();
-    let vu_s = vu_b.as_slice();
-    let p_s = p_b.as_slice();
-    let phi_s = phi_b.as_slice();
+    let t_s = t_b.as_slice()?;
+    let v_s = v_b.as_slice()?;
+    let ff_s = ff_b.as_slice()?;
+    let q_s = q_b.as_slice()?;
+    let vt_s = vt_b.as_slice()?;
+    let vu_s = vu_b.as_slice()?;
+    let p_s = p_b.as_slice()?;
+    let phi_s = phi_b.as_slice()?;
 
     let (mt, tt) = py
         .detach(|| {
@@ -547,12 +553,13 @@ fn sor_solve_ke<'py>(
 
     let [nlev, nlat] = t_b.shape();
     let [r0, r1, nrhs] = rhs_b.shape();
-    if p_b.as_slice().len() != nlev || phi_b.as_slice().len() != nlat || r0 != nlev || r1 != nlat {
+    if p_b.as_slice()?.len() != nlev || phi_b.as_slice()?.len() != nlat || r0 != nlev || r1 != nlat
+    {
         return Err(PyValueError::new_err("sor_solve_ke input shape mismatch"));
     }
 
     // Reorder (nlev, nlat, nrhs) -> nrhs components of C-order (nlev, nlat)
-    let rhs_slice = rhs_b.as_slice();
+    let rhs_slice = rhs_b.as_slice()?;
     let n = nlev * nlat;
     let mut rhs_by_comp = vec![vec![0.0; n]; nrhs];
     for idx in 0..n {
@@ -562,9 +569,9 @@ fn sor_solve_ke<'py>(
         }
     }
 
-    let t_s = t_b.as_slice();
-    let p_s = p_b.as_slice();
-    let phi_s = phi_b.as_slice();
+    let t_s = t_b.as_slice()?;
+    let p_s = p_b.as_slice()?;
+    let phi_s = phi_b.as_slice()?;
 
     let out = py
         .detach(|| {
@@ -626,7 +633,9 @@ fn sor_solve_coo<'py>(
     let col_b = extract_1d_i32(py, col_coo, "col_coo")?;
     let val_b = extract_1d_f64(py, val_coo, "val_coo")?;
 
-    if row_b.as_slice().len() < nnz || col_b.as_slice().len() < nnz || val_b.as_slice().len() < nnz
+    if row_b.as_slice()?.len() < nnz
+        || col_b.as_slice()?.len() < nnz
+        || val_b.as_slice()?.len() < nnz
     {
         return Err(PyValueError::new_err(
             "sor_solve_coo COO array shorter than nnz",
@@ -647,20 +656,10 @@ fn sor_solve_coo<'py>(
         return Err(PyValueError::new_err("sor_solve_coo input shape mismatch"));
     }
 
-    let rhs_col_major: Cow<'_, [f64]> = if !rhs_arr.is_c_contiguous() {
-        // Check if F-contiguous -> zero copy
-        if let Ok(raw_slice) = rhs_arr.as_slice() {
-            Cow::Borrowed(raw_slice)
-        } else {
-            let view = rhs_arr.as_array();
-            let mut buf = Vec::with_capacity(n * nrhs);
-            for col in view.axis_iter(Axis(1)) {
-                buf.extend(col.iter().copied());
-            }
-            Cow::Owned(buf)
-        }
-    } else {
-        let slice = rhs_arr.as_slice().expect("checked C-contiguous");
+    let rhs_col_major: Cow<'_, [f64]> = if rhs_arr.is_c_contiguous() {
+        let slice = rhs_arr
+            .as_slice()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let mut buf = vec![0.0; n * nrhs];
         for i in 0..n {
             let row = &slice[i * nrhs..(i + 1) * nrhs];
@@ -669,11 +668,20 @@ fn sor_solve_coo<'py>(
             }
         }
         Cow::Owned(buf)
+    } else if let Ok(raw_slice) = rhs_arr.as_slice() {
+        Cow::Borrowed(raw_slice)
+    } else {
+        let view = rhs_arr.as_array();
+        let mut buf = Vec::with_capacity(n * nrhs);
+        for col in view.axis_iter(Axis(1)) {
+            buf.extend(col.iter().copied());
+        }
+        Cow::Owned(buf)
     };
 
-    let row_s = row_b.as_slice();
-    let col_s = col_b.as_slice();
-    let val_s = val_b.as_slice();
+    let row_s = row_b.as_slice()?;
+    let col_s = col_b.as_slice()?;
+    let val_s = val_b.as_slice()?;
     let rhs_s = rhs_col_major.as_ref();
 
     let out = py
@@ -751,20 +759,20 @@ fn solve_ke_batch<'py>(
         || rh_b.shape() != [ntime, nlev, nlat]
         || vt_b.shape() != [ntime, nlev, nlat]
         || vu_b.shape() != [ntime, nlev, nlat]
-        || p_b.as_slice().len() != nlev
-        || phi_b.as_slice().len() != nlat
+        || p_b.as_slice()?.len() != nlev
+        || phi_b.as_slice()?.len() != nlat
     {
         return Err(PyValueError::new_err("solve_ke_batch input shape mismatch"));
     }
 
-    let v_s = v_b.as_slice();
-    let t_s = t_b.as_slice();
-    let lh_s = lh_b.as_slice();
-    let rh_s = rh_b.as_slice();
-    let vt_s = vt_b.as_slice();
-    let vu_s = vu_b.as_slice();
-    let p_s = p_b.as_slice();
-    let phi_s = phi_b.as_slice();
+    let v_s = v_b.as_slice()?;
+    let t_s = t_b.as_slice()?;
+    let lh_s = lh_b.as_slice()?;
+    let rh_s = rh_b.as_slice()?;
+    let vt_s = vt_b.as_slice()?;
+    let vu_s = vu_b.as_slice()?;
+    let p_s = p_b.as_slice()?;
+    let phi_s = phi_b.as_slice()?;
 
     let out = py
         .detach(|| {
@@ -818,7 +826,7 @@ enum BaseBuf<'py> {
 }
 
 impl<'py> BaseBuf<'py> {
-    fn as_slice(&self) -> &[f64] {
+    fn as_slice(&self) -> PyResult<&[f64]> {
         match self {
             BaseBuf::TwoD(b) => b.as_slice(),
             BaseBuf::ThreeD(b) => b.as_slice(),
@@ -886,8 +894,8 @@ fn solve_ke_lhs_batch<'py>(
 
     let [ntime, nlev, nlat] = pc_b.shape();
     if tc_b.shape() != [ntime, nlev, nlat]
-        || p_b.as_slice().len() != nlev
-        || phi_b.as_slice().len() != nlat
+        || p_b.as_slice()?.len() != nlev
+        || phi_b.as_slice()?.len() != nlat
     {
         return Err(PyValueError::new_err(
             "solve_ke_lhs_batch input shape mismatch",
@@ -917,12 +925,12 @@ fn solve_ke_lhs_batch<'py>(
     check_base(&pb_b, "psi_base")?;
     check_base(&tb_b, "temp_base")?;
 
-    let pb_s = pb_b.as_slice();
-    let tb_s = tb_b.as_slice();
-    let pc_s = pc_b.as_slice();
-    let tc_s = tc_b.as_slice();
-    let p_s = p_b.as_slice();
-    let phi_s = phi_b.as_slice();
+    let pb_s = pb_b.as_slice()?;
+    let tb_s = tb_b.as_slice()?;
+    let pc_s = pc_b.as_slice()?;
+    let tc_s = tc_b.as_slice()?;
+    let p_s = p_b.as_slice()?;
+    let phi_s = phi_b.as_slice()?;
 
     let (stab, res) = py
         .detach(|| {

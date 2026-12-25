@@ -4,7 +4,7 @@ xarray interface for KuoEliassen Solver
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Hashable, Sequence
 
 import numpy as np
 import xarray as xr
@@ -25,7 +25,7 @@ def _compute_sort_order(values: np.ndarray) -> tuple[np.ndarray | None, np.ndarr
 
 def _extract_ordered_array(
     da: xr.DataArray,
-    target_dims: Sequence[str],
+    target_dims: Sequence[Hashable],
     p_order: np.ndarray | None,
     lat_order: np.ndarray | None,
 ) -> np.ndarray:
@@ -44,8 +44,8 @@ def _restore_array_order(
     arr: np.ndarray,
     inv_p: np.ndarray | None,
     inv_lat: np.ndarray | None,
-    target_dims: Sequence[str],
-    orig_dims: Sequence[str],
+    target_dims: Sequence[Hashable],
+    orig_dims: Sequence[Hashable],
 ) -> np.ndarray:
     """Invert spatial sorting permutations and transpose back to orig_dims."""
     if inv_p is not None:
@@ -64,9 +64,9 @@ def _build_spatial_plan(
     latitude_dim: str,
 ):
     """Build dimension plan, normalized coordinates, and sort/inverse permutations."""
-    orig_dims: list[str] = list(ref.dims)
+    orig_dims: list[Hashable] = list(ref.dims)
     other_dims = [d for d in orig_dims if d not in (pressure_dim, latitude_dim)]
-    target_dims = [*other_dims, pressure_dim, latitude_dim]
+    target_dims: list[Hashable] = [*other_dims, pressure_dim, latitude_dim]
 
     p_raw = np.asarray(ref[pressure_dim].values)
     lat_raw = np.asarray(ref[latitude_dim].values)
@@ -158,17 +158,14 @@ def solve_ke_xarray(
     vt_arr = _extract_ordered_array(vt_eddy, target_dims, p_order, lat_order)
     vu_arr = _extract_ordered_array(vu_eddy, target_dims, p_order, lat_order)
 
-    kwargs = {
-        "qgpv": qgpv,
-        "solver": solver,
-        "omega": omega,
-        "tol": tol,
-        "max_iter": max_iter,
-    }
+    rad_arg: np.ndarray | None = None
+    lat_arg: np.ndarray | None = None
+    heat_arg: np.ndarray | None = None
     if rad_heating is not None and latent_heating is not None:
         rad_arr = _extract_ordered_array(rad_heating, target_dims, p_order, lat_order)
         lat_arr = _extract_ordered_array(latent_heating, target_dims, p_order, lat_order)
     else:
+        assert heating is not None
         heat_arr = _extract_ordered_array(heating, target_dims, p_order, lat_order)
 
     other_shape = temp_arr.shape[:-2]
@@ -179,19 +176,32 @@ def solve_ke_xarray(
         vt_arr = vt_arr.reshape((-1, nlev, nlat))
         vu_arr = vu_arr.reshape((-1, nlev, nlat))
         if rad_heating is not None and latent_heating is not None:
-            kwargs["rad_heating"] = rad_arr.reshape((-1, nlev, nlat))
-            kwargs["latent_heating"] = lat_arr.reshape((-1, nlev, nlat))
+            rad_arg = rad_arr.reshape((-1, nlev, nlat))
+            lat_arg = lat_arr.reshape((-1, nlev, nlat))
         else:
-            kwargs["heating"] = heat_arr.reshape((-1, nlev, nlat))
+            heat_arg = heat_arr.reshape((-1, nlev, nlat))
     else:
         if rad_heating is not None and latent_heating is not None:
-            kwargs["rad_heating"] = rad_arr
-            kwargs["latent_heating"] = lat_arr
+            rad_arg = rad_arr
+            lat_arg = lat_arr
         else:
-            kwargs["heating"] = heat_arr
+            heat_arg = heat_arr
 
     result_dict = solve_ke(
-        v_arr, temp_arr, vt_arr, vu_arr, pressure_pa, latitude_deg, **kwargs
+        v_arr,
+        temp_arr,
+        vt_arr,
+        vu_arr,
+        pressure_pa,
+        latitude_deg,
+        heating=heat_arg,
+        rad_heating=rad_arg,
+        latent_heating=lat_arg,
+        qgpv=qgpv,
+        solver=solver,
+        omega=omega,
+        tol=tol,
+        max_iter=max_iter,
     )
 
     coords = {

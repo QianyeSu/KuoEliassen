@@ -136,10 +136,11 @@ impl CooMatrixForm {
             }
             let mut row_ptr = Vec::with_capacity(n + 1);
             row_ptr.push(0);
+            let mut total = 0usize;
             for &cnt in &counts {
-                row_ptr.push(row_ptr.last().unwrap() + cnt);
+                total += cnt;
+                row_ptr.push(total);
             }
-            let total = *row_ptr.last().unwrap();
             let mut col_ind = vec![0usize; total];
             let mut vals = vec![0.0f64; total];
             let mut cursors = row_ptr[..n].to_vec();

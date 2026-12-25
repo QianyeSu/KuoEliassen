@@ -29,6 +29,7 @@ permissions:
   contents: read
 
 env:
+  PYTHONDONTWRITEBYTECODE: "1"
   FULL_MATRIX: ${{ github.event_name == 'push' || github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) }}
 
 jobs:
@@ -98,7 +99,15 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE="quay.io/pypa/manylinux2014_x86_64:latest"
-          docker pull "$IMAGE"
+          for attempt in 1 2 3; do
+            if docker pull "$IMAGE"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
             -e CARGO_TARGET_DIR="/tmp/cargo-target" \
@@ -132,7 +141,7 @@ jobs:
       - name: Smoke test Linux wheel
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip numpy scipy xarray
+          python -B -m pip install --upgrade pip numpy scipy xarray
           python -B - <<'PY'
           import fnmatch, os, pathlib, re, zipfile
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
@@ -143,7 +152,7 @@ jobs:
               else {"cp312"}
           )
           allow = re.compile(
-              r"^(kuoeliassen/[^/]+\.(py|pyi)|kuoeliassen/_kuoeliassen_rs[^/]*|(?:kuoeliassen|KuoEliassen)-[^/]+\.dist-info/.+)$"
+              r"^(kuoeliassen/(?:[^/]+\.(py|pyi)|py\.typed)|kuoeliassen/_kuoeliassen_rs[^/]*|(?:kuoeliassen|KuoEliassen)-[^/]+\.dist-info/.+)$"
           )
           built_tags = set()
           for whl in whls:
@@ -151,9 +160,11 @@ jobs:
               assert whl.stat().st_size <= 2621440, f"Wheel exceeds 2.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
-                  for name in zf.namelist():
-                      if name.endswith("/"):
-                          continue
+                  names = {name for name in zf.namelist() if not name.endswith("/")}
+                  assert "kuoeliassen/py.typed" in names and "kuoeliassen/_kuoeliassen_rs.pyi" in names, (
+                      f"Missing typing marker/stub in {whl.name}: {sorted(names)}"
+                  )
+                  for name in names:
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
                       assert not name.endswith((".rs", ".pyc", ".f90", ".c", ".h")) and "__pycache__" not in name
           assert built_tags == expected_tags and len(whls) == len(expected_tags), (
@@ -187,6 +198,124 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-linux-x86_64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build_linux_aarch64:
+    needs: [preflight]
+    name: Build Linux wheels (manylinux2014 aarch64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build wheels in manylinux2014_aarch64 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="quay.io/pypa/manylinux2014_aarch64:latest"
+          for attempt in 1 2 3; do
+            if docker pull "$IMAGE"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          docker run --rm \
+            -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
+            -e CARGO_TARGET_DIR="/tmp/cargo-target" \
+            -v "$PWD:/io" -w /io "$IMAGE" \
+            bash -euxo pipefail -c '
+              curl --tlsv1.2 -sSf --retry 5 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="$HOME/.cargo/bin:$PATH"
+              /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: "maturin>=1.0,<2.0"
+              if [ "$FULL_MATRIX" = "true" ]; then
+                TAGS="cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
+              else
+                TAGS="cp312-cp312"
+              fi
+              INTERPS=()
+              for tag in $TAGS; do
+                if [ -x "/opt/python/${tag}/bin/python" ]; then
+                  INTERPS+=("/opt/python/${tag}/bin/python")
+                else
+                  echo "Missing expected Python interpreter: /opt/python/${tag}/bin/python" >&2
+                  exit 1
+                fi
+              done
+              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              chmod -R a+rX dist
+            '
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Smoke test Linux aarch64 wheel
+        run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade pip numpy scipy xarray
+          python -B - <<'PY'
+          import fnmatch, os, pathlib, re, zipfile
+          whls = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert whls, "No wheels found in dist/"
+          expected_tags = (
+              {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+              if os.environ.get("FULL_MATRIX") == "true"
+              else {"cp312"}
+          )
+          allow = re.compile(
+              r"^(kuoeliassen/(?:[^/]+\.(py|pyi)|py\.typed)|kuoeliassen/_kuoeliassen_rs[^/]*|(?:kuoeliassen|KuoEliassen)-[^/]+\.dist-info/.+)$"
+          )
+          built_tags = set()
+          for whl in whls:
+              assert fnmatch.fnmatch(whl.name, "*manylinux2014_aarch64*.whl"), f"Unexpected wheel tag: {whl.name}"
+              assert whl.stat().st_size <= 2621440, f"Wheel exceeds 2.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              built_tags.add(whl.name.split("-")[2])
+              with zipfile.ZipFile(whl) as zf:
+                  names = {name for name in zf.namelist() if not name.endswith("/")}
+                  assert "kuoeliassen/py.typed" in names and "kuoeliassen/_kuoeliassen_rs.pyi" in names, (
+                      f"Missing typing marker/stub in {whl.name}: {sorted(names)}"
+                  )
+                  for name in names:
+                      assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
+                      assert not name.endswith((".rs", ".pyc", ".f90", ".c", ".h")) and "__pycache__" not in name
+          assert built_tags == expected_tags and len(whls) == len(expected_tags), (
+              f"Linux aarch64 wheel matrix parity mismatch: expected {sorted(expected_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
+          )
+          print(f"Linux aarch64 wheel allowlist & parity verified ({len(whls)} wheels)")
+          PY
+          WHL=$(find dist -name '*-cp312-*manylinux2014_aarch64*.whl' | head -n 1)
+          pip install --no-deps "$WHL"
+          SO=$(python -B -c 'import kuoeliassen._kuoeliassen_rs as m; print(m.__file__)')
+          if ldd "$SO" | grep -E "libgfortran|libgomp|libquadmath"; then
+            exit 1
+          fi
+          python -B - <<'PY'
+          import platform, numpy as np, xarray as xr, kuoeliassen
+          assert platform.machine() == "aarch64", f"Expected aarch64 runner, got {platform.machine()!r}"
+          p = np.linspace(20000.0, 100000.0, 5)
+          lat = np.linspace(-40.0, 40.0, 4)
+          v = np.zeros((5, 4))
+          temp = 215.0 + 70.0 * ((p / 100000.0)[:, None] ** 0.25) + 10.0 * np.cos(np.deg2rad(lat))[None, :]
+          q = np.full((5, 4), 1e-5)
+          res = kuoeliassen.solve_ke(v, temp, v, v, p, lat, heating=q)
+          assert res["PSI"].shape == (5, 4) and not np.any(np.isnan(res["PSI"]))
+          da_p = xr.DataArray(temp, dims=["level", "lat"], coords={"level": p / 100.0, "lat": np.deg2rad(lat)})
+          da_z = xr.zeros_like(da_p)
+          da_q = xr.full_like(da_p, 1e-5)
+          xr_res = kuoeliassen.solve_ke_xarray(da_z, da_p, da_z, da_z, heating=da_q)
+          assert not np.any(np.isnan(xr_res["PSI"].values))
+          print(f"KuoEliassen {kuoeliassen.__version__} aarch64 smoke test passed")
+          PY
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-linux-aarch64
           path: dist/*.whl
           if-no-files-found: error
 
@@ -250,7 +379,7 @@ jobs:
           target = os.environ["TARGET"]
           plat_glob = "*macosx_*_arm64*.whl" if target.startswith("aarch64-") else "*macosx_*_x86_64*.whl"
           allow = re.compile(
-              r"^(kuoeliassen/[^/]+\.(py|pyi)|kuoeliassen/_kuoeliassen_rs[^/]*|(?:kuoeliassen|KuoEliassen)-[^/]+\.dist-info/.+)$"
+              r"^(kuoeliassen/(?:[^/]+\.(py|pyi)|py\.typed)|kuoeliassen/_kuoeliassen_rs[^/]*|(?:kuoeliassen|KuoEliassen)-[^/]+\.dist-info/.+)$"
           )
           built_tags = set()
           for whl in whls:
@@ -258,9 +387,11 @@ jobs:
               assert whl.stat().st_size <= 2621440, f"Wheel exceeds 2.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
-                  for name in zf.namelist():
-                      if name.endswith("/"):
-                          continue
+                  names = {name for name in zf.namelist() if not name.endswith("/")}
+                  assert "kuoeliassen/py.typed" in names and "kuoeliassen/_kuoeliassen_rs.pyi" in names, (
+                      f"Missing typing marker/stub in {whl.name}: {sorted(names)}"
+                  )
+                  for name in names:
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
                       assert not name.endswith((".rs", ".pyc", ".f90", ".c", ".h")) and "__pycache__" not in name
           assert built_tags == expected_tags and len(whls) == len(expected_tags), (
@@ -340,7 +471,7 @@ jobs:
               else {"cp312"}
           )
           allow = re.compile(
-              r"^(kuoeliassen/[^/]+\.(py|pyi)|kuoeliassen/_kuoeliassen_rs[^/]*|(?:kuoeliassen|KuoEliassen)-[^/]+\.dist-info/.+)$"
+              r"^(kuoeliassen/(?:[^/]+\.(py|pyi)|py\.typed)|kuoeliassen/_kuoeliassen_rs[^/]*|(?:kuoeliassen|KuoEliassen)-[^/]+\.dist-info/.+)$"
           )
           built_tags = set()
           for whl in whls:
@@ -348,9 +479,11 @@ jobs:
               assert whl.stat().st_size <= 2621440, f"Wheel exceeds 2.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
-                  for name in zf.namelist():
-                      if name.endswith("/"):
-                          continue
+                  names = {name for name in zf.namelist() if not name.endswith("/")}
+                  assert "kuoeliassen/py.typed" in names and "kuoeliassen/_kuoeliassen_rs.pyi" in names, (
+                      f"Missing typing marker/stub in {whl.name}: {sorted(names)}"
+                  )
+                  for name in names:
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
                       assert not name.endswith((".rs", ".pyc", ".f90", ".c", ".h")) and "__pycache__" not in name
           assert built_tags == expected_tags and len(whls) == len(expected_tags), (
@@ -383,8 +516,9 @@ jobs:
   publish:
     name: Publish release & PyPI
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
-    needs: [preflight, build_linux, build_macos, build_windows]
+    needs: [preflight, build_linux, build_linux_aarch64, build_macos, build_windows]
     runs-on: ubuntu-24.04
+    environment: pypi
     permissions:
       contents: write
       id-token: write
@@ -399,7 +533,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Verify full 24-wheel cross-platform matrix parity
+      - name: Verify full 30-wheel cross-platform matrix parity
         shell: bash
         run: |
           set -euo pipefail
@@ -409,6 +543,7 @@ jobs:
           expected_tags = {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
           platforms = {
               "linux_x86_64": "*manylinux2014_x86_64*.whl",
+              "linux_aarch64": "*manylinux2014_aarch64*.whl",
               "macos_arm64": "*macosx_*_arm64*.whl",
               "macos_x86_64": "*macosx_*_x86_64*.whl",
               "win_amd64": "*win_amd64.whl",
@@ -419,14 +554,13 @@ jobs:
               assert tags == expected_tags and len(matched) == len(expected_tags), (
                   f"Publish matrix mismatch for {plat}: expected {sorted(expected_tags)}, got {sorted(tags)} ({len(matched)} files)"
               )
-          assert len(whls) == 24, f"Expected 24 wheels, found {len(whls)}"
-          print("Publish matrix parity verified (24 wheels across 4 platforms x cp310-cp315)")
+          assert len(whls) == 30, f"Expected 30 wheels, found {len(whls)}"
+          print("Publish matrix parity verified (30 wheels across 5 platforms x cp310-cp315)")
           PY
 
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: artifacts
-          password: ${{ secrets.PYPI_API_TOKEN }}
           skip-existing: true
 
       - name: Generate SHA256SUMS.txt
